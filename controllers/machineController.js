@@ -1,6 +1,50 @@
 const logger = require('../utils/logger');
 const db = require('../config/db');
 const ApiResponse = require('../utils/apiResponse');
+const { ensureManualsTable } = require('./manualController');
+
+const syncSmokeAlertForMachine = async (machineRow, io) => {
+  if (!machineRow || !machineRow.id) return;
+  try {
+    const smokeVal = parseFloat(String(machineRow.live_smoke ?? '0').replace(/[^0-9.-]/g, '')) || 0;
+    const dangerLimit = parseFloat(machineRow.smoke_limit_danger) || 300;
+    const lowLimit = parseFloat(machineRow.smoke_limit_low) || 100;
+
+    if (smokeVal >= dangerLimit) {
+      const existing = await db.query(
+        `SELECT id FROM alerts WHERE machine_id = $1 AND message LIKE '%Dangerous Smoke%' AND status != 'Resolved'`,
+        [machineRow.id]
+      );
+      if (existing.rows.length === 0) {
+        const msg = `Dangerous Smoke detected (${smokeVal} PPM >= ${dangerLimit} PPM limit)`;
+        await db.query(
+          `INSERT INTO alerts (machine_id, severity, message, status) VALUES ($1, 'Danger', $2, 'Open')`,
+          [machineRow.id, msg]
+        );
+        if (io) {
+          io.emit('new_alert', { machineId: machineRow.name, alertMessage: msg, severity: 'Danger', timestamp: new Date().toISOString() });
+        }
+      }
+    } else if (smokeVal >= lowLimit) {
+      const existing = await db.query(
+        `SELECT id FROM alerts WHERE machine_id = $1 AND message LIKE '%Smoke%' AND status != 'Resolved'`,
+        [machineRow.id]
+      );
+      if (existing.rows.length === 0) {
+        const msg = `Elevated Smoke alert (${smokeVal} PPM >= ${lowLimit} PPM limit)`;
+        await db.query(
+          `INSERT INTO alerts (machine_id, severity, message, status) VALUES ($1, 'Low', $2, 'Open')`,
+          [machineRow.id, msg]
+        );
+        if (io) {
+          io.emit('new_alert', { machineId: machineRow.name, alertMessage: msg, severity: 'Low', timestamp: new Date().toISOString() });
+        }
+      }
+    }
+  } catch (err) {
+    logger.warn(`[syncSmokeAlertForMachine] ${err.message}`);
+  }
+};
 
 // @desc    Get all machines
 // @route   GET /api/v1/machines
@@ -74,6 +118,8 @@ exports.createMachine = async (req, res, next) => {
       liveNh3,
       live_h2s,
       liveH2s,
+      live_smoke,
+      liveSmoke,
       wifiName,
       wifi_name,
       wifiPassword,
@@ -104,8 +150,15 @@ exports.createMachine = async (req, res, next) => {
       h2s_limit_low,
       h2sLimitDanger,
       h2s_limit_danger,
+      smokeLimitLow,
+      smoke_limit_low,
+      smokeLimitDanger,
+      smoke_limit_danger,
       waterLevelTrigger,
-      water_level_trigger
+      water_level_trigger,
+      qrToken,
+      qr_token,
+      fromQrScan
     } = req.body;
 
     const cleanName = String(name || '').trim();
@@ -113,23 +166,21 @@ exports.createMachine = async (req, res, next) => {
       return res.status(400).json(new ApiResponse(400, null, 'Machine Name is required'));
     }
 
-    // Prevent duplicate machine hardware names/IDs across system
-    const dupCheck = await db.query('SELECT id FROM machines WHERE LOWER(name) = LOWER($1)', [cleanName]);
-    if (dupCheck.rows.length > 0) {
-      return res.status(400).json(new ApiResponse(400, null, `Machine with name "${cleanName}" already exists. Duplicate machine names are strictly prohibited.`));
+    // Resolve target RO with strict role-based tenant validation
+    let targetRoId = ro_id;
+    if (req.user?.role === 'RO Manager') {
+      if (!req.user.roId) {
+        return res.status(403).json(new ApiResponse(403, null, 'Your RO account is not linked to any Retail Outlet'));
+      }
+      targetRoId = req.user.roId;
     }
 
-    if (!ro_id) {
+    if (!targetRoId) {
       return res.status(400).json(new ApiResponse(400, null, 'Please assign an RO'));
     }
 
-    // Role-based tenant validation to prevent IDOR
-    if (req.user?.role === 'RO Manager') {
-      return res.status(403).json(new ApiResponse(403, null, 'RO Managers have Read-Only access and cannot register machines'));
-    }
-
     // Check if the assigned RO exists and belongs to caller's OMC if OMC Admin
-    const roCheck = await db.query('SELECT id, name, status, omc_id FROM ro WHERE id = $1', [ro_id]);
+    const roCheck = await db.query('SELECT id, name, status, omc_id FROM ro WHERE id = $1', [targetRoId]);
     if (roCheck.rows.length === 0) {
       return res.status(400).json(new ApiResponse(400, null, 'Selected RO not found'));
     }
@@ -143,6 +194,10 @@ exports.createMachine = async (req, res, next) => {
       return res.status(400).json(new ApiResponse(400, null, `Cannot create machine for Inactive RO "${targetRo.name}". Please activate the RO first.`));
     }
 
+    await ensureManualsTable();
+    const rawQrToken = String(qrToken || qr_token || '').trim() || null;
+    const isScanFlow = Boolean(rawQrToken || fromQrScan);
+
     const dateVal = install_date || created_at || new Date();
     const installDateStr = String(install_date || created_at || new Date().toISOString().split('T')[0]).split('T')[0];
     const tempVal = String(live_temp || liveTemp || '28').replace(/[^0-9.-]/g, '') || '28';
@@ -151,6 +206,7 @@ exports.createMachine = async (req, res, next) => {
     const odourVal = String(live_odour || liveOdour || '40').replace(/[^0-9.-]/g, '') || '40';
     const nh3Val = String(live_nh3 || liveNh3 || '0').replace(/[^0-9.-]/g, '') || '0';
     const h2sVal = String(live_h2s || liveH2s || '0').replace(/[^0-9.-]/g, '') || '0';
+    const smokeVal = String(live_smoke || liveSmoke || '0').replace(/[^0-9.-]/g, '') || '0';
     const wifiN = wifi_name || wifiName || null;
     const wifiP = wifi_password || wifiPassword || null;
     const tLow = String(temp_limit_low || tempLimitLow || '20');
@@ -166,31 +222,152 @@ exports.createMachine = async (req, res, next) => {
     const nDang = String(nh3_limit_danger || nh3LimitDanger || '50');
     const sLow = String(h2s_limit_low || h2sLimitLow || '10');
     const sDang = String(h2s_limit_danger || h2sLimitDanger || '20');
+    const smLow = String(smoke_limit_low || smokeLimitLow || '100');
+    const smDang = String(smoke_limit_danger || smokeLimitDanger || '300');
     const wTrig = String(water_level_trigger || waterLevelTrigger || 'Low');
     const healthVal = health_score !== undefined && health_score !== null ? health_score : 100;
     const maintVal = last_maintenance || null;
     const statusVal = status || 'Inactive';
-    const typeVal = type || 'Dispenser';
+    let typeVal = type || 'Dispenser';
 
-    const result = await db.query(
-      `INSERT INTO machines (
-        name, ro_id, type, status, health_score, last_maintenance, created_at, install_date,
-        live_temp, live_water, live_humidity, live_odour, live_nh3, live_h2s,
-        wifi_name, wifi_password, temp_limit_low, temp_limit_medium, temp_limit_danger,
-        humidity_limit_low, humidity_limit_medium, humidity_limit_danger,
-        odour_limit_low, odour_limit_medium, odour_limit_danger,
-        nh3_limit_low, nh3_limit_danger, h2s_limit_low, h2s_limit_danger, water_level_trigger
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30) RETURNING *`,
-      [
-        name, ro_id, typeVal, statusVal, healthVal, maintVal, dateVal, installDateStr,
-        tempVal, waterVal, humVal, odourVal, nh3Val, h2sVal,
-        wifiN, wifiP, tLow, tMed, tDang,
-        hLow, hMed, hDang,
-        oLow, oMed, oDang,
-        nLow, nDang, sLow, sDang, wTrig
-      ]
-    );
-    
+    const client = await db.pool.connect();
+    let createdRow = null;
+    try {
+      await client.query('BEGIN');
+
+      // 1. If scanned with a unique QR token or manual exists, lock & verify one-time scan
+      let matchedManual = null;
+      if (rawQrToken) {
+        const manualRes = await client.query(
+          `SELECT mm.*, r.name AS assigned_ro_name
+           FROM machine_manuals mm
+           LEFT JOIN ro r ON mm.assigned_ro_id = r.id
+           WHERE mm.qr_token = $1
+           FOR UPDATE OF mm`,
+          [rawQrToken]
+        );
+        if (manualRes.rows.length === 0) {
+          await client.query('ROLLBACK');
+          return res.status(404).json(new ApiResponse(404, null, 'Invalid or unrecognized Machine QR code'));
+        }
+        matchedManual = manualRes.rows[0];
+        if (matchedManual.is_used) {
+          await client.query('ROLLBACK');
+          return res.status(409).json(
+            new ApiResponse(409, { code: 'EXISTING_QR', alreadyUsed: true, assignedRoName: matchedManual.assigned_ro_name || null }, 'Existing QR')
+          );
+        }
+        if (matchedManual.machine_type && !type) {
+          typeVal = matchedManual.machine_type;
+        }
+      } else {
+        const byIdRes = await client.query(
+          `SELECT mm.*, r.name AS assigned_ro_name
+           FROM machine_manuals mm
+           LEFT JOIN ro r ON mm.assigned_ro_id = r.id
+           WHERE LOWER(mm.machine_id) = LOWER($1)
+           FOR UPDATE OF mm`,
+          [cleanName]
+        );
+        if (byIdRes.rows.length > 0) {
+          matchedManual = byIdRes.rows[0];
+          if (matchedManual.is_used && isScanFlow) {
+            await client.query('ROLLBACK');
+            return res.status(409).json(
+              new ApiResponse(409, { code: 'EXISTING_QR', alreadyUsed: true, assignedRoName: matchedManual.assigned_ro_name || null }, 'Existing QR')
+            );
+          }
+        }
+      }
+
+      // 2. Prevent duplicate machine names/IDs already assigned to an RO
+      const dupCheck = await client.query(
+        `SELECT m.id, m.name, m.ro_id, r.name AS ro_name
+         FROM machines m
+         LEFT JOIN ro r ON m.ro_id = r.id
+         WHERE LOWER(m.name) = LOWER($1)
+         FOR UPDATE OF m`,
+        [cleanName]
+      );
+      const existingUnassigned = dupCheck.rows.find(row => !row.ro_id);
+      if (dupCheck.rows.length > 0 && !existingUnassigned) {
+        await client.query('ROLLBACK');
+        if (isScanFlow) {
+          return res.status(409).json(
+            new ApiResponse(409, { code: 'EXISTING_QR', alreadyUsed: true, assignedRoName: dupCheck.rows[0].ro_name || null }, 'Existing QR')
+          );
+        }
+        const assignedLabel = dupCheck.rows[0].ro_name ? ` (assigned to RO "${dupCheck.rows[0].ro_name}")` : '';
+        return res.status(400).json(
+          new ApiResponse(400, null, `Machine with name "${cleanName}" already exists${assignedLabel}. Duplicate machine names are strictly prohibited.`)
+        );
+      }
+
+      const result = existingUnassigned
+        ? await client.query(
+            `UPDATE machines SET
+              ro_id = $1, type = $2, status = $3, health_score = $4, last_maintenance = $5,
+              created_at = $6, install_date = $7, live_temp = $8, live_water = $9, live_humidity = $10,
+              live_odour = $11, live_nh3 = $12, live_h2s = $13, live_smoke = $14,
+              wifi_name = $15, wifi_password = $16, temp_limit_low = $17, temp_limit_medium = $18,
+              temp_limit_danger = $19, humidity_limit_low = $20, humidity_limit_medium = $21,
+              humidity_limit_danger = $22, odour_limit_low = $23, odour_limit_medium = $24,
+              odour_limit_danger = $25, nh3_limit_low = $26, nh3_limit_danger = $27,
+              h2s_limit_low = $28, h2s_limit_danger = $29, smoke_limit_low = $30,
+              smoke_limit_danger = $31, water_level_trigger = $32
+             WHERE id = $33 RETURNING *`,
+            [
+              targetRoId, typeVal, statusVal, healthVal, maintVal, dateVal, installDateStr,
+              tempVal, waterVal, humVal, odourVal, nh3Val, h2sVal, smokeVal,
+              wifiN, wifiP, tLow, tMed, tDang, hLow, hMed, hDang,
+              oLow, oMed, oDang, nLow, nDang, sLow, sDang, smLow, smDang, wTrig,
+              existingUnassigned.id
+            ]
+          )
+        : await client.query(
+            `INSERT INTO machines (
+              name, ro_id, type, status, health_score, last_maintenance, created_at, install_date,
+              live_temp, live_water, live_humidity, live_odour, live_nh3, live_h2s, live_smoke,
+              wifi_name, wifi_password, temp_limit_low, temp_limit_medium, temp_limit_danger,
+              humidity_limit_low, humidity_limit_medium, humidity_limit_danger,
+              odour_limit_low, odour_limit_medium, odour_limit_danger,
+              nh3_limit_low, nh3_limit_danger, h2s_limit_low, h2s_limit_danger,
+              smoke_limit_low, smoke_limit_danger, water_level_trigger
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33) RETURNING *`,
+            [
+              cleanName, targetRoId, typeVal, statusVal, healthVal, maintVal, dateVal, installDateStr,
+              tempVal, waterVal, humVal, odourVal, nh3Val, h2sVal, smokeVal,
+              wifiN, wifiP, tLow, tMed, tDang,
+              hLow, hMed, hDang,
+              oLow, oMed, oDang,
+              nLow, nDang, sLow, sDang, smLow, smDang, wTrig
+            ]
+          );
+
+      createdRow = result.rows[0];
+
+      // 3. Mark manual QR as consumed (one-time scan enforced)
+      if (matchedManual && !matchedManual.is_used) {
+        await client.query(
+          `UPDATE machine_manuals
+           SET is_used = TRUE,
+               used_by_user_id = $1,
+               assigned_ro_id = $2,
+               assigned_machine_db_id = $3,
+               used_at = NOW()
+           WHERE id = $4`,
+          [req.user?.id || null, targetRoId, createdRow.id, matchedManual.id]
+        );
+      }
+
+      await client.query('COMMIT');
+    } catch (txError) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw txError;
+    } finally {
+      client.release();
+    }
+
     if (wifiN) {
       try {
         const { publishMachineCommand } = require('../services/mqttService');
@@ -199,7 +376,20 @@ exports.createMachine = async (req, res, next) => {
         logger.warn(`[createMachine] Failed to publish MQTT WiFi command: ${mErr.message}`);
       }
     }
-    res.status(201).json(new ApiResponse(201, result.rows[0], 'Machine created successfully'));
+    const io = req.app?.get('io');
+    await syncSmokeAlertForMachine(createdRow, io);
+    if (io) {
+      io.emit('machine_assigned', {
+        ...createdRow,
+        ro_name: targetRo.name,
+        omc_id: targetRo.omc_id
+      });
+    }
+    res.status(201).json(new ApiResponse(201, {
+      ...createdRow,
+      ro_name: targetRo.name,
+      omc_id: targetRo.omc_id
+    }, 'Machine created successfully'));
   } catch (error) { next(error); }
 };
 
@@ -230,6 +420,8 @@ exports.updateMachine = async (req, res, next) => {
       liveNh3,
       live_h2s,
       liveH2s,
+      live_smoke,
+      liveSmoke,
       wifiName,
       wifi_name,
       wifiPassword,
@@ -260,6 +452,10 @@ exports.updateMachine = async (req, res, next) => {
       h2s_limit_low,
       h2sLimitDanger,
       h2s_limit_danger,
+      smokeLimitLow,
+      smoke_limit_low,
+      smokeLimitDanger,
+      smoke_limit_danger,
       waterLevelTrigger,
       water_level_trigger
     } = req.body;
@@ -299,6 +495,7 @@ exports.updateMachine = async (req, res, next) => {
     const odourVal = String(live_odour || liveOdour || '40').replace(/[^0-9.-]/g, '') || '40';
     const nh3Val = String(live_nh3 || liveNh3 || '0').replace(/[^0-9.-]/g, '') || '0';
     const h2sVal = String(live_h2s || liveH2s || '0').replace(/[^0-9.-]/g, '') || '0';
+    const smokeVal = String(live_smoke || liveSmoke || '0').replace(/[^0-9.-]/g, '') || '0';
     const wifiN = wifi_name || wifiName || null;
     const wifiP = wifi_password || wifiPassword || null;
     const tLow = String(temp_limit_low || tempLimitLow || '20');
@@ -314,6 +511,8 @@ exports.updateMachine = async (req, res, next) => {
     const nDang = String(nh3_limit_danger || nh3LimitDanger || '50');
     const sLow = String(h2s_limit_low || h2sLimitLow || '10');
     const sDang = String(h2s_limit_danger || h2sLimitDanger || '20');
+    const smLow = String(smoke_limit_low || smokeLimitLow || '100');
+    const smDang = String(smoke_limit_danger || smokeLimitDanger || '300');
     const wTrig = String(water_level_trigger || waterLevelTrigger || 'Low');
     const healthVal = health_score !== undefined && health_score !== null ? health_score : 100;
     const maintVal = last_maintenance || null;
@@ -323,18 +522,19 @@ exports.updateMachine = async (req, res, next) => {
     const fields = [
       'name = $1', 'ro_id = $2', 'type = $3', 'status = $4', 'health_score = $5',
       'last_maintenance = $6', 'live_temp = $7', 'live_water = $8', 'live_humidity = $9',
-      'live_odour = $10', 'live_nh3 = $11', 'live_h2s = $12', 'wifi_name = $13',
-      'wifi_password = $14', 'temp_limit_low = $15', 'temp_limit_medium = $16',
-      'temp_limit_danger = $17', 'humidity_limit_low = $18', 'humidity_limit_medium = $19',
-      'humidity_limit_danger = $20', 'odour_limit_low = $21', 'odour_limit_medium = $22',
-      'odour_limit_danger = $23', 'nh3_limit_low = $24', 'nh3_limit_danger = $25',
-      'h2s_limit_low = $26', 'h2s_limit_danger = $27', 'water_level_trigger = $28'
+      'live_odour = $10', 'live_nh3 = $11', 'live_h2s = $12', 'live_smoke = $13', 'wifi_name = $14',
+      'wifi_password = $15', 'temp_limit_low = $16', 'temp_limit_medium = $17',
+      'temp_limit_danger = $18', 'humidity_limit_low = $19', 'humidity_limit_medium = $20',
+      'humidity_limit_danger = $21', 'odour_limit_low = $22', 'odour_limit_medium = $23',
+      'odour_limit_danger = $24', 'nh3_limit_low = $25', 'nh3_limit_danger = $26',
+      'h2s_limit_low = $27', 'h2s_limit_danger = $28', 'smoke_limit_low = $29',
+      'smoke_limit_danger = $30', 'water_level_trigger = $31'
     ];
     let params = [
       targetName, ro_id, typeVal, statusVal, healthVal, maintVal,
-      tempVal, waterVal, humVal, odourVal, nh3Val, h2sVal,
+      tempVal, waterVal, humVal, odourVal, nh3Val, h2sVal, smokeVal,
       wifiN, wifiP, tLow, tMed, tDang, hLow, hMed, hDang,
-      oLow, oMed, oDang, nLow, nDang, sLow, sDang, wTrig
+      oLow, oMed, oDang, nLow, nDang, sLow, sDang, smLow, smDang, wTrig
     ];
 
     if (dateVal) {
@@ -368,6 +568,12 @@ exports.updateMachine = async (req, res, next) => {
         logger.warn(`[updateMachine] Failed to publish MQTT WiFi command: ${mErr.message}`);
       }
     }
+    try {
+      const { invalidateMachineCache } = require('../services/mqttService');
+      invalidateMachineCache(existingMachine.name);
+      invalidateMachineCache(targetName);
+    } catch (_) {}
+    await syncSmokeAlertForMachine(result.rows[0], req.app?.get('io'));
     res.status(200).json(new ApiResponse(200, result.rows[0], 'Machine updated successfully'));
   } catch (error) { next(error); }
 };

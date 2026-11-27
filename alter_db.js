@@ -13,6 +13,7 @@ const alterTables = async () => {
       ADD COLUMN IF NOT EXISTS live_odour VARCHAR(50),
       ADD COLUMN IF NOT EXISTS live_nh3 VARCHAR(50),
       ADD COLUMN IF NOT EXISTS live_h2s VARCHAR(50),
+      ADD COLUMN IF NOT EXISTS live_smoke VARCHAR(50) DEFAULT '0',
       ADD COLUMN IF NOT EXISTS wifi_name VARCHAR(255),
       ADD COLUMN IF NOT EXISTS wifi_password VARCHAR(255),
       ADD COLUMN IF NOT EXISTS temp_limit_low VARCHAR(50),
@@ -28,8 +29,13 @@ const alterTables = async () => {
       ADD COLUMN IF NOT EXISTS nh3_limit_danger VARCHAR(50),
       ADD COLUMN IF NOT EXISTS h2s_limit_low VARCHAR(50),
       ADD COLUMN IF NOT EXISTS h2s_limit_danger VARCHAR(50),
+      ADD COLUMN IF NOT EXISTS smoke_limit_low VARCHAR(50) DEFAULT '100',
+      ADD COLUMN IF NOT EXISTS smoke_limit_danger VARCHAR(50) DEFAULT '300',
       ADD COLUMN IF NOT EXISTS water_level_trigger VARCHAR(50),
       ADD COLUMN IF NOT EXISTS visits INTEGER DEFAULT 0;
+
+      ALTER TABLE telemetry_history
+      ADD COLUMN IF NOT EXISTS smoke NUMERIC;
 
       CREATE TABLE IF NOT EXISTS footfall_history (
         id SERIAL PRIMARY KEY,

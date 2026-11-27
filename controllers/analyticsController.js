@@ -2,6 +2,11 @@ const ApiResponse = require('../utils/apiResponse');
 const logger = require('../utils/logger');
 const pool = require('../config/db');
 
+// Historical days (< today IST) always remain visible even if a machine is Inactive today;
+// today's (= today IST) telemetry/usage is hidden whenever the machine or its parent RO is Inactive.
+const ACTIVE_OR_PAST_DAY = (alias) =>
+  `(DATE(${alias}.created_at + INTERVAL '5 hours 30 minutes') < (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata')::DATE OR (LOWER(COALESCE(m.status, 'Inactive')) NOT IN ('inactive', 'offline') AND LOWER(COALESCE(r.status, 'Active')) != 'inactive'))`;
+
 exports.getTelemetryHistory = async (req, res, next) => {
   try {
     const { machineId, startDate, endDate, omcId: qOmcId, roId: qRoId } = req.query;
@@ -17,33 +22,33 @@ exports.getTelemetryHistory = async (req, res, next) => {
     if (role === 'RO Manager' && roId) {
       params.push(roId);
       const pIdx = params.length;
-      thWhere += ` AND machine_name IN (SELECT name FROM machines WHERE ro_id = $${pIdx})`;
-      fhWhere += ` AND machine_name IN (SELECT name FROM machines WHERE ro_id = $${pIdx})`;
+      thWhere += ` AND th.machine_name IN (SELECT name FROM machines WHERE ro_id = $${pIdx})`;
+      fhWhere += ` AND fh.machine_name IN (SELECT name FROM machines WHERE ro_id = $${pIdx})`;
     } else if (role === 'OMC Admin' && omcId) {
       params.push(omcId);
       const pIdx = params.length;
-      thWhere += ` AND machine_name IN (SELECT m.name FROM machines m JOIN ro r ON m.ro_id = r.id WHERE r.omc_id = $${pIdx})`;
-      fhWhere += ` AND machine_name IN (SELECT m.name FROM machines m JOIN ro r ON m.ro_id = r.id WHERE r.omc_id = $${pIdx})`;
+      thWhere += ` AND th.machine_name IN (SELECT m2.name FROM machines m2 JOIN ro r2 ON m2.ro_id = r2.id WHERE r2.omc_id = $${pIdx})`;
+      fhWhere += ` AND fh.machine_name IN (SELECT m2.name FROM machines m2 JOIN ro r2 ON m2.ro_id = r2.id WHERE r2.omc_id = $${pIdx})`;
     } else {
       if (omcId && omcId !== 'All') {
         params.push(omcId);
         const pIdx = params.length;
-        thWhere += ` AND machine_name IN (SELECT m.name FROM machines m JOIN ro r ON m.ro_id = r.id WHERE r.omc_id = $${pIdx} OR r.omc_id::text = $${pIdx})`;
-        fhWhere += ` AND machine_name IN (SELECT m.name FROM machines m JOIN ro r ON m.ro_id = r.id WHERE r.omc_id = $${pIdx} OR r.omc_id::text = $${pIdx})`;
+        thWhere += ` AND th.machine_name IN (SELECT m2.name FROM machines m2 JOIN ro r2 ON m2.ro_id = r2.id WHERE r2.omc_id = $${pIdx} OR r2.omc_id::text = $${pIdx})`;
+        fhWhere += ` AND fh.machine_name IN (SELECT m2.name FROM machines m2 JOIN ro r2 ON m2.ro_id = r2.id WHERE r2.omc_id = $${pIdx} OR r2.omc_id::text = $${pIdx})`;
       }
       if (roId && roId !== 'All') {
         params.push(roId);
         const pIdx = params.length;
-        thWhere += ` AND machine_name IN (SELECT name FROM machines WHERE ro_id = $${pIdx} OR ro_id::text = $${pIdx})`;
-        fhWhere += ` AND machine_name IN (SELECT name FROM machines WHERE ro_id = $${pIdx} OR ro_id::text = $${pIdx})`;
+        thWhere += ` AND th.machine_name IN (SELECT name FROM machines WHERE ro_id = $${pIdx} OR ro_id::text = $${pIdx})`;
+        fhWhere += ` AND fh.machine_name IN (SELECT name FROM machines WHERE ro_id = $${pIdx} OR ro_id::text = $${pIdx})`;
       }
     }
 
     if (machineId && machineId !== 'All') {
       params.push(machineId);
       const pIdx = params.length;
-      thWhere += ` AND (LOWER(machine_name) = LOWER($${pIdx}) OR REPLACE(LOWER(machine_name), 'o', '0') = REPLACE(LOWER($${pIdx}), 'o', '0'))`;
-      fhWhere += ` AND (LOWER(machine_name) = LOWER($${pIdx}) OR REPLACE(LOWER(machine_name), 'o', '0') = REPLACE(LOWER($${pIdx}), 'o', '0'))`;
+      thWhere += ` AND (LOWER(th.machine_name) = LOWER($${pIdx}) OR REPLACE(LOWER(th.machine_name), 'o', '0') = REPLACE(LOWER($${pIdx}), 'o', '0'))`;
+      fhWhere += ` AND (LOWER(fh.machine_name) = LOWER($${pIdx}) OR REPLACE(LOWER(fh.machine_name), 'o', '0') = REPLACE(LOWER($${pIdx}), 'o', '0'))`;
     }
 
     let startParamIdx = null;
@@ -62,8 +67,8 @@ exports.getTelemetryHistory = async (req, res, next) => {
     const startExpr = startParamIdx ? `$${startParamIdx}::DATE` : `(CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata')::DATE - INTERVAL '6 days'`;
     const endExpr = endParamIdx ? `$${endParamIdx}::DATE` : `(CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata')::DATE`;
 
-    thWhere += ` AND DATE(created_at + INTERVAL '5 hours 30 minutes') >= ${startExpr} AND DATE(created_at + INTERVAL '5 hours 30 minutes') <= ${endExpr}`;
-    fhWhere += ` AND DATE(created_at + INTERVAL '5 hours 30 minutes') >= ${startExpr} AND DATE(created_at + INTERVAL '5 hours 30 minutes') <= ${endExpr}`;
+    thWhere += ` AND DATE(th.created_at + INTERVAL '5 hours 30 minutes') >= ${startExpr} AND DATE(th.created_at + INTERVAL '5 hours 30 minutes') <= ${endExpr}`;
+    fhWhere += ` AND DATE(fh.created_at + INTERVAL '5 hours 30 minutes') >= ${startExpr} AND DATE(fh.created_at + INTERVAL '5 hours 30 minutes') <= ${endExpr}`;
 
     const query = `
       WITH date_range AS (
@@ -75,25 +80,38 @@ exports.getTelemetryHistory = async (req, res, next) => {
       ),
       d_th AS (
         SELECT 
-          DATE(created_at + INTERVAL '5 hours 30 minutes') as day,
-          ROUND(AVG(temperature), 1) as avg_temp,
-          ROUND(AVG(humidity), 1) as avg_humidity,
-          ROUND(AVG(odour), 1) as avg_odour,
-          ROUND(AVG(COALESCE(nh3, 0)), 1) as avg_nh3,
-          ROUND(AVG(COALESCE(h2s, 0)), 1) as avg_h2s,
-          ROUND(AVG(water), 1) as avg_water,
-          COUNT(CASE WHEN water <= 20 THEN 1 END) as total_water_alerts
-        FROM telemetry_history
+          DATE(th.created_at + INTERVAL '5 hours 30 minutes') as day,
+          ROUND(AVG(th.temperature), 1) as avg_temp,
+          ROUND(AVG(th.humidity), 1) as avg_humidity,
+          ROUND(AVG(th.odour), 1) as avg_odour,
+          ROUND(AVG(COALESCE(th.nh3, 0)), 1) as avg_nh3,
+          ROUND(AVG(COALESCE(th.h2s, 0)), 1) as avg_h2s,
+          ROUND(AVG(COALESCE(th.smoke, 0)), 1) as avg_smoke,
+          ROUND(AVG(th.water), 1) as avg_water,
+          COUNT(CASE WHEN th.water <= 20 THEN 1 END) as total_water_alerts
+        FROM telemetry_history th
+        LEFT JOIN machines m ON (
+          LOWER(m.name) = LOWER(th.machine_name) OR 
+          REPLACE(LOWER(m.name), 'o', '0') = REPLACE(LOWER(th.machine_name), 'o', '0')
+        )
+        LEFT JOIN ro r ON m.ro_id = r.id
         WHERE ${thWhere}
-        GROUP BY DATE(created_at + INTERVAL '5 hours 30 minutes')
+          AND ${ACTIVE_OR_PAST_DAY('th')}
+        GROUP BY DATE(th.created_at + INTERVAL '5 hours 30 minutes')
       ),
       d_fh AS (
         SELECT 
-          DATE(created_at + INTERVAL '5 hours 30 minutes') as day,
+          DATE(fh.created_at + INTERVAL '5 hours 30 minutes') as day,
           COUNT(*) as visits
-        FROM footfall_history
+        FROM footfall_history fh
+        LEFT JOIN machines m ON (
+          LOWER(m.name) = LOWER(fh.machine_name) OR 
+          REPLACE(LOWER(m.name), 'o', '0') = REPLACE(LOWER(fh.machine_name), 'o', '0')
+        )
+        LEFT JOIN ro r ON m.ro_id = r.id
         WHERE ${fhWhere}
-        GROUP BY DATE(created_at + INTERVAL '5 hours 30 minutes')
+          AND ${ACTIVE_OR_PAST_DAY('fh')}
+        GROUP BY DATE(fh.created_at + INTERVAL '5 hours 30 minutes')
       )
       SELECT 
         TO_CHAR(dr.day, 'DD Mon') as date,
@@ -103,6 +121,7 @@ exports.getTelemetryHistory = async (req, res, next) => {
         d_th.avg_odour,
         d_th.avg_nh3,
         d_th.avg_h2s,
+        d_th.avg_smoke,
         d_th.avg_water,
         COALESCE(d_th.total_water_alerts, 0) as total_water_alerts,
         COALESCE(d_fh.visits, 0) as total_visits
@@ -139,18 +158,25 @@ exports.getDashboardStats = async (req, res, next) => {
       const targetOmcId = omcId || req.user?.omcId;
       if (targetOmcId) {
         machineParams.push(targetOmcId);
-        machineFilter = `AND th.machine_name IN (SELECT m.name FROM machines m JOIN ro r ON m.ro_id = r.id WHERE r.omc_id = $${machineParams.length})`;
+        machineFilter = `AND th.machine_name IN (SELECT m2.name FROM machines m2 JOIN ro r2 ON m2.ro_id = r2.id WHERE r2.omc_id = $${machineParams.length})`;
       }
     }
 
-    // 1. Fetch today's footfall strictly from dedicated footfall_history (PERSON_IN events only)
+    // 1. Fetch today's footfall strictly from active machines in footfall_history (PERSON_IN events only)
     let todayUsers = 0;
     try {
       const ffTodayRes = await pool.query(`
         SELECT COUNT(*) as today_users 
         FROM footfall_history th
+        LEFT JOIN machines m ON (
+          LOWER(m.name) = LOWER(th.machine_name) OR 
+          REPLACE(LOWER(m.name), 'o', '0') = REPLACE(LOWER(th.machine_name), 'o', '0')
+        )
+        LEFT JOIN ro r ON m.ro_id = r.id
         WHERE (th.created_at + INTERVAL '5 hours 30 minutes') >= (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata')::DATE 
           AND (th.created_at + INTERVAL '5 hours 30 minutes') < (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata')::DATE + INTERVAL '1 day' 
+          AND LOWER(COALESCE(m.status, 'Inactive')) NOT IN ('inactive', 'offline')
+          AND LOWER(COALESCE(r.status, 'Active')) != 'inactive'
           ${machineFilter}
       `, machineParams);
       todayUsers = parseInt(ffTodayRes.rows[0]?.today_users || 0, 10);
@@ -158,18 +184,23 @@ exports.getDashboardStats = async (req, res, next) => {
       logger.error(`[Analytics] Error fetching today's footfall: ${e.message}`);
     }
 
-    // 2. Fetch daily footfall (last 7 days) strictly from footfall_history
+    // 2. Fetch daily footfall (last 7 days), hiding today's footfall for currently Inactive machines
     let historyRows = [];
     try {
       const ffHistRes = await pool.query(`
         SELECT 
           TO_CHAR(d.day, 'Mon DD') as day,
           TO_CHAR(d.day, 'Mon DD (Dy)') as full_day,
-          COALESCE(COUNT(th.id), 0) as users
+          COALESCE(COUNT(CASE WHEN ${ACTIVE_OR_PAST_DAY('th')} THEN th.id END), 0) as users
         FROM generate_series((CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata')::DATE - INTERVAL '6 days', (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata')::DATE, '1 day'::interval) d(day)
         LEFT JOIN footfall_history th ON (th.created_at + INTERVAL '5 hours 30 minutes') >= d.day 
           AND (th.created_at + INTERVAL '5 hours 30 minutes') < d.day + INTERVAL '1 day' 
           ${machineFilter}
+        LEFT JOIN machines m ON (
+          LOWER(m.name) = LOWER(th.machine_name) OR 
+          REPLACE(LOWER(m.name), 'o', '0') = REPLACE(LOWER(th.machine_name), 'o', '0')
+        )
+        LEFT JOIN ro r ON m.ro_id = r.id
         GROUP BY d.day
         ORDER BY d.day ASC
       `, machineParams);
@@ -219,10 +250,17 @@ exports.getLiveReadings = async (req, res, next) => {
         COALESCE(th.odour, 0) as "vocGas",
         COALESCE(th.nh3, 0) as "nh3",
         COALESCE(th.h2s, 0) as "h2s",
+        COALESCE(th.smoke, 0) as "smoke",
         COALESCE(th.water, 0) as "water",
         TO_CHAR(th.created_at + INTERVAL '5 hours 30 minutes', 'YYYY-MM-DD"T"HH24:MI:SS.MS+05:30') as "timestamp"
       FROM telemetry_history th
+      LEFT JOIN machines m ON (
+        LOWER(m.name) = LOWER(th.machine_name) OR 
+        REPLACE(LOWER(m.name), 'o', '0') = REPLACE(LOWER(th.machine_name), 'o', '0')
+      )
+      LEFT JOIN ro r ON m.ro_id = r.id
       WHERE 1=1
+        AND ${ACTIVE_OR_PAST_DAY('th')}
     `;
     const params = [];
 
@@ -306,6 +344,11 @@ exports.getDailySensorReports = async (req, res, next) => {
         ROUND(AVG(COALESCE(th.h2s, 0)), 1) as "h2sAvg",
         ROUND(MAX(COALESCE(th.h2s, 0)), 1) as "h2sMax",
 
+        -- Smoke (Min, Avg, Max)
+        ROUND(MIN(COALESCE(th.smoke, 0)), 1) as "smokeMin",
+        ROUND(AVG(COALESCE(th.smoke, 0)), 1) as "smokeAvg",
+        ROUND(MAX(COALESCE(th.smoke, 0)), 1) as "smokeMax",
+
         -- Water
         ROUND(AVG(th.water), 1) as "waterAvg",
         COUNT(CASE WHEN th.water <= 20 THEN 1 END) as "waterAlerts",
@@ -320,6 +363,7 @@ exports.getDailySensorReports = async (req, res, next) => {
       LEFT JOIN ro r ON m.ro_id = r.id
       LEFT JOIN omc o ON r.omc_id = o.id
       WHERE 1=1
+        AND ${ACTIVE_OR_PAST_DAY('th')}
     `;
     const params = [];
 
@@ -396,6 +440,7 @@ exports.getFootfallReports = async (req, res, next) => {
       LEFT JOIN ro r ON m.ro_id = r.id
       LEFT JOIN omc o ON r.omc_id = o.id
       WHERE 1=1
+        AND ${ACTIVE_OR_PAST_DAY('fh')}
     `;
     const params = [];
 
@@ -462,7 +507,13 @@ exports.getFootfallReadings = async (req, res, next) => {
         fh.machine_name as "machineId",
         TO_CHAR(fh.created_at + INTERVAL '5 hours 30 minutes', 'YYYY-MM-DD"T"HH24:MI:SS.MS+05:30') as "timestamp"
       FROM footfall_history fh
+      LEFT JOIN machines m ON (
+        LOWER(m.name) = LOWER(fh.machine_name) OR
+        REPLACE(LOWER(m.name), 'o', '0') = REPLACE(LOWER(fh.machine_name), 'o', '0')
+      )
+      LEFT JOIN ro r ON m.ro_id = r.id
       WHERE 1=1
+        AND ${ACTIVE_OR_PAST_DAY('fh')}
     `;
     const params = [];
 

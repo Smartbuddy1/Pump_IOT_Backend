@@ -15,9 +15,11 @@ exports.getOMCs = async (req, res, next) => {
     if (role === 'OMC Admin' && omcId) {
       // OMC Admin only sees their own OMC
       result = await db.query(`SELECT ${safeFields} FROM omc WHERE id = $1`, [omcId]);
-    } else if (role === 'RO Manager' && omcId) {
-      // RO Manager sees the parent OMC
-      result = await db.query(`SELECT ${safeFields} FROM omc WHERE id = $1`, [omcId]);
+    } else if (role === 'RO Manager' && (omcId || req.user?.roId)) {
+      // RO Manager sees the parent OMC (resolve via omcId or ro.omc_id)
+      result = omcId
+        ? await db.query(`SELECT ${safeFields} FROM omc WHERE id = $1`, [omcId])
+        : await db.query(`SELECT ${safeFields} FROM omc WHERE id = (SELECT omc_id FROM ro WHERE id = $1)`, [req.user.roId]);
     } else {
       // Super Admin sees all
       result = await db.query(`SELECT ${safeFields} FROM omc ORDER BY LOWER(name) ASC`);

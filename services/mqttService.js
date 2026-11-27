@@ -36,7 +36,7 @@ const getCachedMachineInfo = async (machineName) => {
   }
   try {
     const mRes = await pool.query(
-      `SELECT m.id, m.name, m.ro_id, r.omc_id 
+      `SELECT m.id, m.name, m.ro_id, r.omc_id, m.smoke_limit_low, m.smoke_limit_danger 
        FROM machines m 
        LEFT JOIN ro r ON m.ro_id = r.id 
        WHERE LOWER(m.name) = LOWER($1) 
@@ -56,7 +56,29 @@ const getCachedMachineInfo = async (machineName) => {
   }
 };
 
+const invalidateMachineCache = (machineName) => {
+  if (!machineName) return;
+  machineMetadataCache.delete(String(machineName).toLowerCase().trim());
+};
+
 const initMqtt = (io) => {
+  // Ensure required smoke & footfall schema columns exist immediately on startup
+  pool.query(`
+    ALTER TABLE machines ADD COLUMN IF NOT EXISTS visits INTEGER DEFAULT 0;
+    ALTER TABLE machines ADD COLUMN IF NOT EXISTS live_smoke VARCHAR(50) DEFAULT '0';
+    ALTER TABLE machines ADD COLUMN IF NOT EXISTS smoke_limit_low VARCHAR(50) DEFAULT '100';
+    ALTER TABLE machines ADD COLUMN IF NOT EXISTS smoke_limit_danger VARCHAR(50) DEFAULT '300';
+    ALTER TABLE telemetry_history ADD COLUMN IF NOT EXISTS smoke NUMERIC;
+    CREATE TABLE IF NOT EXISTS footfall_history (
+      id SERIAL PRIMARY KEY,
+      machine_name VARCHAR(100) NOT NULL,
+      machine_id INTEGER,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE INDEX IF NOT EXISTS idx_footfall_history_machine_date ON footfall_history (machine_name, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_footfall_history_created_at ON footfall_history (created_at DESC);
+  `).catch(err => logger.error(`[DB Migration] Startup auto-migration error: ${err.message}`));
+
   logger.info(`[MQTT] Connecting to Mosquitto Broker at: ${MQTT_BROKER} (Client: ${mqttOptions.clientId})`);
 
   mqttClient = mqtt.connect(MQTT_BROKER, mqttOptions);
@@ -311,10 +333,10 @@ const initMqtt = (io) => {
       // Format 2 (CSV without ID): LIVE_DATA,28,45,55,30,12,8 (machineId from topic)
       // Format 3 (JSON): { "machine_id": "SBP2T101", "temperature": 28, "water": 45, "humidity": 55, "odour": 30, "nh3": 12, "h2s": 8 }
       const isLiveCsv = parts.length >= 2 && (parts[0] === 'LIVE_DATA' || parts[1] === 'LIVE_DATA');
-      const isLiveJson = parsedJson && (parsedJson.temperature !== undefined || parsedJson.temp !== undefined || parsedJson.live_temp !== undefined);
+      const isLiveJson = parsedJson && (parsedJson.temperature !== undefined || parsedJson.temp !== undefined || parsedJson.live_temp !== undefined || parsedJson.smoke !== undefined);
 
       if (isLiveCsv || isLiveJson) {
-        let rawTemp, rawWater, rawHum, rawOdour, rawNh3, rawH2s;
+        let rawTemp, rawWater, rawHum, rawOdour, rawNh3, rawH2s, rawSmoke;
 
         if (isLiveJson) {
           rawTemp = parsedJson.temperature ?? parsedJson.temp ?? parsedJson.live_temp ?? '28';
@@ -322,6 +344,7 @@ const initMqtt = (io) => {
           rawOdour = parsedJson.voc ?? parsedJson.voc_gas ?? parsedJson.odour ?? parsedJson.odor ?? parsedJson.live_odour ?? '40';
           rawNh3 = parsedJson.nh3 ?? parsedJson.live_nh3 ?? '0';
           rawH2s = parsedJson.h2s ?? parsedJson.live_h2s ?? '0';
+          rawSmoke = parsedJson.smoke ?? parsedJson.smoke_level ?? parsedJson.live_smoke ?? parsedJson.mq2 ?? '0';
 
           const jWater = parsedJson.water ?? parsedJson.water_level ?? parsedJson.live_water;
           if (jWater === 0 || jWater === '0' || String(jWater).toLowerCase() === 'low') {
@@ -341,12 +364,36 @@ const initMqtt = (io) => {
           // "1 is normal"
           // "0 is low level"
           const lastDataPart = String(dataParts[dataParts.length - 1] || '').trim();
-          const isWaterAtEnd = (dataParts.length >= 6) && (
-            lastDataPart === '0' || lastDataPart === '1' || 
-            lastDataPart.toLowerCase() === 'normal' || lastDataPart.toLowerCase() === 'low'
-          );
+          const isWaterVal = (v) => {
+            const s = String(v || '').trim().toLowerCase();
+            return s === '0' || s === '1' || s === 'normal' || s === 'low';
+          };
+          const isWaterAtEnd = (dataParts.length >= 6) && isWaterVal(lastDataPart);
 
-          if (isWaterAtEnd) {
+          if (dataParts.length >= 7) {
+            // Supports both:
+            // Format A: temp,hum,voc,nh3,h2s,smoke,water_level
+            // Format B: temp,hum,voc,nh3,h2s,water_level,smoke
+            rawTemp = dataParts[0];
+            rawHum = dataParts[1];
+            rawOdour = dataParts[2];
+            rawNh3 = dataParts[3];
+            rawH2s = dataParts[4];
+            if (isWaterVal(dataParts[6])) {
+              rawSmoke = dataParts[5];
+              rawWater = (lastDataPart === '1' || lastDataPart.toLowerCase() === 'normal') ? 'Normal' : 'Low';
+            } else if (isWaterVal(dataParts[5])) {
+              rawWater = (String(dataParts[5]).trim() === '1' || String(dataParts[5]).toLowerCase() === 'normal') ? 'Normal' : 'Low';
+              rawSmoke = dataParts[6];
+            } else {
+              rawWater = dataParts[1];
+              rawHum = dataParts[2];
+              rawOdour = dataParts[3];
+              rawNh3 = dataParts[4];
+              rawH2s = dataParts[5];
+              rawSmoke = dataParts[6];
+            }
+          } else if (isWaterAtEnd) {
             // New Hardware format: MachineID,LIVE_DATA,temp,hum,voc,nh3,h2s,water_level
             // E.g.: SBE2O001,LIVE_DATA,33,55,1231,627,1379,1 (1 = Normal)
             // E.g.: SBE2O001,LIVE_DATA,33,55,1231,627,1379,0 (0 = Low Level)
@@ -356,6 +403,7 @@ const initMqtt = (io) => {
             rawNh3 = dataParts[3];
             rawH2s = dataParts[4];
             rawWater = (lastDataPart === '1' || lastDataPart.toLowerCase() === 'normal') ? 'Normal' : 'Low';
+            rawSmoke = '0';
           } else if (dataParts.length === 5) {
             // Hardware format from petroleum topic without water: MachineID,LIVE_DATA,temp,hum,voc,nh3,h2s
             // E.g.: SBE2O001,LIVE_DATA,33,55,1231,627,1379
@@ -365,6 +413,7 @@ const initMqtt = (io) => {
             rawNh3 = dataParts[3];
             rawH2s = dataParts[4];
             rawWater = 'Normal';
+            rawSmoke = '0';
           } else if (dataParts.length >= 6) {
             // Legacy / Simulator format with water at index 1: MachineID,LIVE_DATA,temp,water,hum,odour,nh3,h2s
             rawTemp = dataParts[0];
@@ -373,6 +422,7 @@ const initMqtt = (io) => {
             rawOdour = dataParts[3];
             rawNh3 = dataParts[4];
             rawH2s = dataParts[5];
+            rawSmoke = '0';
           } else if (dataParts.length === 4) {
             // E.g.: SBP2T101,LIVE_DATA,27,80,45,15
             rawTemp = dataParts[0];
@@ -381,6 +431,7 @@ const initMqtt = (io) => {
             rawOdour = dataParts[3];
             rawNh3 = '0';
             rawH2s = '0';
+            rawSmoke = '0';
           } else {
             rawTemp = dataParts[0] || '28';
             rawWater = dataParts[1] || 'Normal';
@@ -388,6 +439,7 @@ const initMqtt = (io) => {
             rawOdour = dataParts[3] || '40';
             rawNh3 = dataParts[4] || '0';
             rawH2s = dataParts[5] || '0';
+            rawSmoke = dataParts[6] || '0';
           }
         }
 
@@ -440,6 +492,19 @@ const initMqtt = (io) => {
         if (h2sVal > 100000) h2sVal = 100000;
         const h2sRaw = String(h2sVal);
 
+        const cleanSmokeStr = String(rawSmoke || '').trim().toLowerCase();
+        let smokeVal = parseFloat(cleanSmokeStr.replace(/[^0-9.-]/g, ''));
+        if (isNaN(smokeVal)) {
+          if (cleanSmokeStr.includes('detect') || cleanSmokeStr === 'high' || cleanSmokeStr === 'smoke' || cleanSmokeStr === 'danger' || cleanSmokeStr === 'true') {
+            smokeVal = parseFloat(machineInfo?.smoke_limit_danger) || 300;
+          } else {
+            smokeVal = 0;
+          }
+        }
+        if (smokeVal < 0) smokeVal = 0;
+        if (smokeVal > 100000) smokeVal = 100000;
+        const smokeRaw = String(smokeVal);
+
         // Update live machine readings in database
         const updateRes = await pool.query(
           `UPDATE machines 
@@ -449,11 +514,12 @@ const initMqtt = (io) => {
                live_odour = $4,
                live_nh3 = COALESCE($5, live_nh3),
                live_h2s = COALESCE($6, live_h2s),
+               live_smoke = COALESCE($7, live_smoke),
                status = 'Active',
                last_seen = CURRENT_TIMESTAMP
-           WHERE LOWER(name) = LOWER($7) 
-              OR REPLACE(LOWER(name), 'o', '0') = REPLACE(LOWER($7), 'o', '0')`,
-          [temp, waterStatus, humidity, odour, nh3Raw, h2sRaw, machineIdStr]
+           WHERE LOWER(name) = LOWER($8) 
+              OR REPLACE(LOWER(name), 'o', '0') = REPLACE(LOWER($8), 'o', '0')`,
+          [temp, waterStatus, humidity, odour, nh3Raw, h2sRaw, smokeRaw, machineIdStr]
         );
 
         // If machine does not exist in DB yet, auto-register it to default RO so live telemetry is never lost!
@@ -461,9 +527,9 @@ const initMqtt = (io) => {
           const defaultRoRes = await pool.query('SELECT id FROM ro ORDER BY id ASC LIMIT 1');
           const defaultRoId = defaultRoRes.rows[0]?.id || 1;
           await pool.query(
-            `INSERT INTO machines (name, ro_id, type, status, live_temp, live_water, live_humidity, live_odour, live_nh3, live_h2s, last_seen)
-             VALUES ($1, $2, 'Dispenser', 'Active', $3, $4, $5, $6, $7, $8, CURRENT_TIMESTAMP)`,
-            [machineIdStr, defaultRoId, temp, waterStatus, humidity, odour, nh3Raw, h2sRaw]
+            `INSERT INTO machines (name, ro_id, type, status, live_temp, live_water, live_humidity, live_odour, live_nh3, live_h2s, live_smoke, last_seen)
+             VALUES ($1, $2, 'Dispenser', 'Active', $3, $4, $5, $6, $7, $8, $9, CURRENT_TIMESTAMP)`,
+            [machineIdStr, defaultRoId, temp, waterStatus, humidity, odour, nh3Raw, h2sRaw, smokeRaw]
           );
           logger.info(`[MQTT Auto-Register] Machine ${machineIdStr} auto-registered under RO ${defaultRoId} with live telemetry!`);
           machineMetadataCache.delete(machineIdStr.toLowerCase());
@@ -662,6 +728,72 @@ const initMqtt = (io) => {
                 [targetMachineId]
               );
             }
+
+            // 7. Smoke Sensor Alert Lifecycle (Danger >= smokeDangerLimit, Warning >= smokeLowLimit, Resolve < smokeLowLimit)
+            const smokeDangerLimit = parseFloat(machineInfo?.smoke_limit_danger) || 300;
+            const smokeLowLimit = parseFloat(machineInfo?.smoke_limit_low) || 100;
+            if (smokeVal >= smokeDangerLimit) {
+              await pool.query(
+                `UPDATE alerts SET status = 'Resolved' WHERE machine_id = $1 AND message LIKE '%Elevated Smoke%' AND status != 'Resolved'`,
+                [targetMachineId]
+              );
+              const existingSmoke = await pool.query(
+                `SELECT id FROM alerts WHERE machine_id = $1 AND message LIKE '%Dangerous Smoke%' AND status != 'Resolved'`,
+                [targetMachineId]
+              );
+              if (existingSmoke.rows.length === 0) {
+                const smokeMsg = `Dangerous Smoke detected (${smokeVal} PPM >= ${smokeDangerLimit} PPM limit)`;
+                await pool.query(
+                  `INSERT INTO alerts (machine_id, severity, message, status) VALUES ($1, 'Danger', $2, 'Open')`,
+                  [targetMachineId, smokeMsg]
+                );
+                const smokePayload = { machineId: canonicalId, alertMessage: smokeMsg, severity: 'Danger', timestamp: new Date().toISOString() };
+                if (io) {
+                  if (machineInfo?.omc_id) io.to(`omc_${machineInfo.omc_id}`).emit('new_alert', smokePayload);
+                  if (machineInfo?.ro_id) io.to(`ro_${machineInfo.ro_id}`).emit('new_alert', smokePayload);
+                  io.to('super_admin').emit('new_alert', smokePayload);
+                  io.emit('new_alert', smokePayload);
+                }
+                console.log(`⚠️ Smoke Danger Alert Created in DB: [${canonicalId}] -> ${smokeVal} PPM`);
+              }
+            } else if (smokeVal >= smokeLowLimit) {
+              const existingAnySmoke = await pool.query(
+                `SELECT id FROM alerts WHERE machine_id = $1 AND message LIKE '%Smoke%' AND status != 'Resolved'`,
+                [targetMachineId]
+              );
+              if (existingAnySmoke.rows.length === 0) {
+                const smokeWarnMsg = `Elevated Smoke alert (${smokeVal} PPM >= ${smokeLowLimit} PPM limit)`;
+                await pool.query(
+                  `INSERT INTO alerts (machine_id, severity, message, status) VALUES ($1, 'Low', $2, 'Open')`,
+                  [targetMachineId, smokeWarnMsg]
+                );
+                const smokeWarnPayload = { machineId: canonicalId, alertMessage: smokeWarnMsg, severity: 'Low', timestamp: new Date().toISOString() };
+                if (io) {
+                  if (machineInfo?.omc_id) io.to(`omc_${machineInfo.omc_id}`).emit('new_alert', smokeWarnPayload);
+                  if (machineInfo?.ro_id) io.to(`ro_${machineInfo.ro_id}`).emit('new_alert', smokeWarnPayload);
+                  io.to('super_admin').emit('new_alert', smokeWarnPayload);
+                  io.emit('new_alert', smokeWarnPayload);
+                }
+                console.log(`⚠️ Smoke Warning Alert Created in DB: [${canonicalId}] -> ${smokeVal} PPM`);
+              }
+            } else if (smokeVal < smokeLowLimit) {
+              const resolveSmokeRes = await pool.query(
+                `UPDATE alerts SET status = 'Resolved' WHERE machine_id = $1 AND message LIKE '%Smoke%' AND status != 'Resolved' RETURNING id`,
+                [targetMachineId]
+              );
+              if (resolveSmokeRes.rowCount > 0 && io) {
+                const resolveSmokePayload = {
+                  machineId: canonicalId,
+                  alertMessage: 'Smoke cleared',
+                  status: 'Resolved',
+                  timestamp: new Date().toISOString()
+                };
+                if (machineInfo?.omc_id) io.to(`omc_${machineInfo.omc_id}`).emit('alert_resolved', resolveSmokePayload);
+                if (machineInfo?.ro_id) io.to(`ro_${machineInfo.ro_id}`).emit('alert_resolved', resolveSmokePayload);
+                io.to('super_admin').emit('alert_resolved', resolveSmokePayload);
+                io.emit('alert_resolved', resolveSmokePayload);
+              }
+            }
           } catch (wAlertErr) {
             logger.error(`[Water Alert Lifecycle Error]: ${wAlertErr.message}`);
           }
@@ -670,9 +802,9 @@ const initMqtt = (io) => {
         // Insert into telemetry_history for analytics & graphs
         try {
           await pool.query(
-            `INSERT INTO telemetry_history (machine_name, temperature, water, humidity, odour, nh3, h2s) 
-             VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-            [canonicalId, parseFloat(tempRaw) || 0, waterNumeric, parseFloat(humRaw) || 0, parseFloat(odourRaw) || 0, parseFloat(nh3Raw) || 0, parseFloat(h2sRaw) || 0]
+            `INSERT INTO telemetry_history (machine_name, temperature, water, humidity, odour, nh3, h2s, smoke) 
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+            [canonicalId, parseFloat(tempRaw) || 0, waterNumeric, parseFloat(humRaw) || 0, parseFloat(odourRaw) || 0, parseFloat(nh3Raw) || 0, parseFloat(h2sRaw) || 0, parseFloat(smokeRaw) || 0]
           );
         } catch (histErr) {
           await pool.query(
@@ -693,6 +825,7 @@ const initMqtt = (io) => {
           odour: odour,
           nh3: nh3Raw,
           h2s: h2sRaw,
+          smoke: smokeRaw,
           timestamp: new Date().toISOString()
         };
 
@@ -710,7 +843,7 @@ const initMqtt = (io) => {
           io.emit('machine_status_update', statusPayload);
         }
 
-        console.log(`✅ Telemetry saved for ${canonicalId}: Temp=${temp}, Hum=${humidity}, VOC=${odour}, NH3=${nh3Raw}, H2S=${h2sRaw}, Water=${waterStatus} (${waterStatus === 'Normal' ? '1-Normal' : '0-Low'})`);
+        console.log(`✅ Telemetry saved for ${canonicalId}: Temp=${temp}, Hum=${humidity}, VOC=${odour}, NH3=${nh3Raw}, H2S=${h2sRaw}, Smoke=${smokeRaw}, Water=${waterStatus} (${waterStatus === 'Normal' ? '1-Normal' : '0-Low'})`);
         logger.info(`[MQTT Processed] Telemetry updated for ${machineIdStr} (Topic: ${topic})`);
         return;
       }
@@ -845,3 +978,4 @@ const publishMachineCommand = (machineName, commandStr) => {
 module.exports = initMqtt;
 module.exports.getMqttClient = getMqttClient;
 module.exports.publishMachineCommand = publishMachineCommand;
+module.exports.invalidateMachineCache = invalidateMachineCache;

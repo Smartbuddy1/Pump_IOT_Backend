@@ -20,6 +20,8 @@ const machineRoutes = require('./routes/machineRoutes');
 const alertRoutes = require('./routes/alertRoutes');
 const analyticsRoutes = require('./routes/analyticsRoutes');
 const feedbackRoutes = require('./routes/feedbackRoutes');
+const manualRoutes = require('./routes/manualRoutes');
+const { ensureManualsTable } = require('./controllers/manualController');
 const initMqtt = require('./services/mqttService');
 
 const app = express();
@@ -228,6 +230,7 @@ app.use('/api/v1/machine', machineRoutes);
 app.use('/api/v1/alerts', alertRoutes);
 app.use('/api/v1/analytics', analyticsRoutes);
 app.use('/api/v1/feedback', feedbackRoutes);
+app.use('/api/v1/manuals', manualRoutes);
 
 // Root & Health Check Routes
 app.get('/', (req, res) => {
@@ -254,6 +257,7 @@ const runningServer = server.listen(port, () => {
   
   // Initialize MQTT Client to listen for hardware data
   initMqtt(io);
+  ensureManualsTable().catch((err) => logger.warn(`[Manual] Table init skipped: ${err.message}`));
 
   // Automated Telemetry Retention Pruning (runs 1 min after startup, then every 24 hours)
   const pruneTelemetry = async () => {

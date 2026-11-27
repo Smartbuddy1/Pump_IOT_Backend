@@ -6,7 +6,7 @@ exports.alertValidation = [
     .isInt().withMessage('Machine ID must be an integer'),
   body('severity')
     .notEmpty().withMessage('Severity is required')
-    .isIn(['Info', 'Warning', 'Critical']).withMessage('Invalid severity level'),
+    .isIn(['Info', 'Warning', 'Critical', 'Danger', 'Low', 'Medium', 'High']).withMessage('Invalid severity level'),
   body('message')
     .notEmpty().withMessage('Message is required')
     .trim()

@@ -61,6 +61,7 @@ const initDatabase = async () => {
         live_odour VARCHAR(50) DEFAULT '0',
         live_nh3 VARCHAR(50) DEFAULT '0',
         live_h2s VARCHAR(50) DEFAULT '0',
+        live_smoke VARCHAR(50) DEFAULT '0',
         wifi_name VARCHAR(255),
         wifi_password VARCHAR(255),
         install_date VARCHAR(50),
@@ -77,6 +78,8 @@ const initDatabase = async () => {
         nh3_limit_danger VARCHAR(50) DEFAULT '50',
         h2s_limit_low VARCHAR(50) DEFAULT '10',
         h2s_limit_danger VARCHAR(50) DEFAULT '20',
+        smoke_limit_low VARCHAR(50) DEFAULT '100',
+        smoke_limit_danger VARCHAR(50) DEFAULT '300',
         water_level_trigger VARCHAR(50) DEFAULT 'Low',
         visits INTEGER DEFAULT 0,
         last_maintenance DATE,
@@ -87,6 +90,7 @@ const initDatabase = async () => {
       ALTER TABLE machines
         ADD COLUMN IF NOT EXISTS live_nh3 VARCHAR(50) DEFAULT '0',
         ADD COLUMN IF NOT EXISTS live_h2s VARCHAR(50) DEFAULT '0',
+        ADD COLUMN IF NOT EXISTS live_smoke VARCHAR(50) DEFAULT '0',
         ADD COLUMN IF NOT EXISTS wifi_name VARCHAR(255),
         ADD COLUMN IF NOT EXISTS wifi_password VARCHAR(255),
         ADD COLUMN IF NOT EXISTS install_date VARCHAR(50),
@@ -104,6 +108,8 @@ const initDatabase = async () => {
         ADD COLUMN IF NOT EXISTS nh3_limit_danger VARCHAR(50) DEFAULT '50',
         ADD COLUMN IF NOT EXISTS h2s_limit_low VARCHAR(50) DEFAULT '10',
         ADD COLUMN IF NOT EXISTS h2s_limit_danger VARCHAR(50) DEFAULT '20',
+        ADD COLUMN IF NOT EXISTS smoke_limit_low VARCHAR(50) DEFAULT '100',
+        ADD COLUMN IF NOT EXISTS smoke_limit_danger VARCHAR(50) DEFAULT '300',
         ADD COLUMN IF NOT EXISTS water_level_trigger VARCHAR(50) DEFAULT 'Low',
         ADD COLUMN IF NOT EXISTS last_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP;
     `);
@@ -131,8 +137,10 @@ const initDatabase = async () => {
         odour NUMERIC,
         nh3 NUMERIC,
         h2s NUMERIC,
+        smoke NUMERIC,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
       );
+      ALTER TABLE telemetry_history ADD COLUMN IF NOT EXISTS smoke NUMERIC;
     `);
 
     // 6.5. Dedicated Footfall History table (PERSON_IN events)

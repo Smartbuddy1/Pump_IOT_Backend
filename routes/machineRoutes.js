@@ -10,7 +10,7 @@ router.use(protect); // All machine routes require authentication
 
 router.route('/')
   .get(getMachines)
-  .post(authorize('Super Admin', 'OMC Admin'), machineValidation, validate, createMachine);
+  .post(authorize('Super Admin', 'OMC Admin', 'RO Manager'), machineValidation, validate, createMachine);
 
 router.route('/:id')
   .put(authorize('Super Admin', 'OMC Admin'), machineValidation, validate, updateMachine)

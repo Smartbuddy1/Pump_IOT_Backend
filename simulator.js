@@ -47,10 +47,11 @@ async function startSimulator() {
         const odour = (Math.random() * (25 - 5) + 5).toFixed(1); // 5 to 25 PPM (clean)
         const nh3 = (Math.random() * (15 - 2) + 2).toFixed(1); // 2 to 15 PPM
         const h2s = (Math.random() * (10 - 1) + 1).toFixed(1); // 1 to 10 PPM
+        const smoke = Math.random() > 0.85 ? Math.round(Math.random() * (420 - 310) + 310) : Math.round(Math.random() * 45); // occasional smoke spike
         const waterLevel = Math.random() > 0.1 ? 1 : 0; // 90% normal (1), 10% low level (0)
 
-        // New Hardware format: MachineID,LIVE_DATA,temp,hum,voc,nh3,h2s,water_level
-        const payload = `${mName},LIVE_DATA,${temp},${humidity},${odour},${nh3},${h2s},${waterLevel}`;
+        // New Hardware format: MachineID,LIVE_DATA,temp,hum,voc,nh3,h2s,smoke,water_level
+        const payload = `${mName},LIVE_DATA,${temp},${humidity},${odour},${nh3},${h2s},${smoke},${waterLevel}`;
 
         // 1. Publish to unified topic 'petroleum'
         client.publish(MAIN_TOPIC, payload, () => {
@@ -78,7 +79,7 @@ async function startSimulator() {
     setInterval(() => {
       if (machineNames.length === 0) return;
       const mName = machineNames[Math.floor(Math.random() * machineNames.length)];
-      const alertTypes = ['Water Level Low - Refill required', 'High Temperature Detected'];
+      const alertTypes = ['Water Level Low - Refill required', 'High Temperature Detected', 'Dangerous Smoke detected (340 PPM >= 300 PPM limit)'];
       const randomAlert = alertTypes[Math.floor(Math.random() * alertTypes.length)];
       const payload = `${mName},ALERT,${randomAlert}`;
 
