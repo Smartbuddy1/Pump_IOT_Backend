@@ -9,9 +9,11 @@ set -e  # किसी error वर script बंद होईल
 
 echo "🚀 Petroleum IoT - EC2 Deployment सुरू..."
 
-PROJECT_DIR="/home/ubuntu/petroleum-iot"
-BACKEND_DIR="$PROJECT_DIR/backend"
-FRONTEND_DIR="$PROJECT_DIR/frontend"
+PROJECT_DIR="${PROJECT_DIR:-/home/ubuntu/petroleum-iot}"
+BACKEND_DIR="${BACKEND_DIR:-$PROJECT_DIR/backend}"
+if [[ ! -f "$BACKEND_DIR/server.js" ]]; then BACKEND_DIR="$(cd "$(dirname "$0")" && pwd)"; fi
+FRONTEND_DIR="${FRONTEND_DIR:-$PROJECT_DIR/frontend}"
+if [[ ! -f "$FRONTEND_DIR/vite.config.js" ]]; then FRONTEND_DIR="$(dirname "$BACKEND_DIR")/Pump_IOT_Frontend"; fi
 
 # ── Step 1: Node.js & npm version check ──────────────────────────
 echo "📦 Node version: $(node -v)"
@@ -21,32 +23,29 @@ echo "📦 npm version: $(npm -v)"
 echo ""
 echo "⚙️  Backend setup..."
 cd "$BACKEND_DIR"
-npm install --production
+npm ci --omit=dev
 
 # .env.production → .env copy करा
-cp .env.production .env
-
-# Check Mosquitto MQTT Broker service
-if systemctl is-active --quiet mosquitto; then
-    echo "✅ Mosquitto MQTT Broker is running on port 1883"
-else
-    echo "⚠️ Mosquitto not running. Attempting to restart..."
-    sudo systemctl restart mosquitto || true
-fi
+install -m 600 .env.production .env
 
 # PM2 ने backend start/restart करा
 if pm2 list | grep -q "petroleum-backend"; then
-    pm2 restart petroleum-backend
+    NODE_ENV=production pm2 restart petroleum-backend --update-env
 else
-    pm2 start server.js --name petroleum-backend
+    NODE_ENV=production pm2 start server.js --name petroleum-backend
 fi
-echo "✅ Backend running on port 5000"
+health_url="${HEALTH_URL:-http://127.0.0.1:5000/api/health}"
+for attempt in {1..30}; do
+    if curl -fsS --max-time 3 "$health_url" >/dev/null; then break; fi
+    if [ "$attempt" -eq 30 ]; then echo "Backend database or broker is unavailable" >&2; exit 1; fi
+    sleep 2
+done
 
 # ── Step 3: Frontend Build ────────────────────────────────────────
 echo ""
 echo "🏗️  Frontend build..."
 cd "$FRONTEND_DIR"
-npm install
+npm ci
 npm run build  # हे .env.production automatically वापरतो
 
 # Create symlink so Nginx /p2t/ subpath directly resolves all static assets
@@ -62,7 +61,14 @@ echo "✅ Nginx reloaded"
 pm2 save
 echo "✅ PM2 startup config saved"
 
+IMDS_TOKEN=$(curl -s --max-time 2 -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 21600" || true)
+if [[ -n "$IMDS_TOKEN" ]]; then
+    PUBLIC_IP=$(curl -s --max-time 2 -H "X-aws-ec2-metadata-token: $IMDS_TOKEN" http://169.254.169.254/latest/meta-data/public-ipv4 || echo "localhost")
+else
+    PUBLIC_IP=$(curl -s --max-time 2 http://169.254.169.254/latest/meta-data/public-ipv4 || echo "localhost")
+fi
+
 echo ""
 echo "🎉 Deployment Complete!"
-echo "   Frontend: http://$(curl -s http://169.254.169.254/latest/meta-data/public-ipv4)"
-echo "   Backend API: http://$(curl -s http://169.254.169.254/latest/meta-data/public-ipv4)/api/v1"
+echo "   Frontend: http://$PUBLIC_IP/p2t/"
+echo "   Backend API: http://$PUBLIC_IP/p2t-backend/api/v1"

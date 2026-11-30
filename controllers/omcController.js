@@ -12,17 +12,21 @@ exports.getOMCs = async (req, res, next) => {
     const omcId = req.user?.omcId;
     let result;
     const safeFields = 'id, name, location, contact, status, created_at';
-    if (role === 'OMC Admin' && omcId) {
+    if (role === 'OMC Admin') {
+      if (!omcId) return res.status(200).json(new ApiResponse(200, [], 'OMCs retrieved successfully'));
       // OMC Admin only sees their own OMC
       result = await db.query(`SELECT ${safeFields} FROM omc WHERE id = $1`, [omcId]);
-    } else if (role === 'RO Manager' && (omcId || req.user?.roId)) {
-      // RO Manager sees the parent OMC (resolve via omcId or ro.omc_id)
+    } else if (['RO Manager', 'Operator'].includes(role)) {
+      if (!omcId && !req.user?.roId) return res.status(200).json(new ApiResponse(200, [], 'OMCs retrieved successfully'));
+      // RO Manager / Operator sees the parent OMC (resolve via omcId or ro.omc_id)
       result = omcId
         ? await db.query(`SELECT ${safeFields} FROM omc WHERE id = $1`, [omcId])
         : await db.query(`SELECT ${safeFields} FROM omc WHERE id = (SELECT omc_id FROM ro WHERE id = $1)`, [req.user.roId]);
-    } else {
+    } else if (role === 'Super Admin') {
       // Super Admin sees all
       result = await db.query(`SELECT ${safeFields} FROM omc ORDER BY LOWER(name) ASC`);
+    } else {
+      return res.status(200).json(new ApiResponse(200, [], 'OMCs retrieved successfully'));
     }
     // logger.info([getOMCs]);
     res.status(200).json(new ApiResponse(200, result.rows, 'OMCs retrieved successfully'));
@@ -94,7 +98,7 @@ exports.createOMC = async (req, res, next) => {
 
       await client.query('COMMIT');
     } catch (txErr) {
-      await client.query('ROLLBACK');
+      await client.query('ROLLBACK').catch(() => {});
       throw txErr;
     } finally {
       client.release();
@@ -119,11 +123,14 @@ exports.createOMC = async (req, res, next) => {
 exports.updateOMC = async (req, res, next) => {
   try {
     const { id } = req.params;
-    const { name, location, contact, contact_password } = req.body;
+    const { name, location, contact, contact_password, status } = req.body;
 
     // Tenant authorization check to prevent IDOR
-    if (req.user?.role === 'OMC Admin' && parseInt(id, 10) !== parseInt(req.user.omcId, 10)) {
+    if (req.user?.role === 'OMC Admin' && Number(id) !== Number(req.user.omcId)) {
       return res.status(403).json(new ApiResponse(403, null, 'Not authorized to update another OMC'));
+    }
+    if (req.user?.role === 'OMC Admin' && status !== undefined && String(status).toLowerCase() === 'inactive') {
+      return res.status(403).json(new ApiResponse(403, null, 'Only Super Admin can deactivate an OMC'));
     }
 
     const cleanContact = String(contact || '').replace(/\D/g, '').trim();
@@ -158,8 +165,10 @@ exports.updateOMC = async (req, res, next) => {
       return res.status(400).json(new ApiResponse(400, null, 'Password must be at least 8 characters long'));
     }
 
-    let updateFields = 'name = $1, location = $2, contact = $3';
-    let updateParams = [name, location, cleanContact];
+    const cleanName = name !== undefined ? String(name).trim() : null;
+    const cleanLocation = location !== undefined ? String(location).trim() : null;
+    let updateFields = 'name = COALESCE($1, name), location = COALESCE($2, location), contact = $3';
+    let updateParams = [cleanName, cleanLocation, cleanContact];
 
     if (isNewRawPassword) {
       const saltForUpdate = await bcrypt.genSalt(10);
@@ -167,29 +176,57 @@ exports.updateOMC = async (req, res, next) => {
       updateFields += ', contact_password = $4';
       updateParams.push(hashedPwdForOmc);
     }
+    if (status !== undefined) {
+      if (!['Active','Inactive'].includes(status)) return res.status(400).json(new ApiResponse(400,null,'Invalid OMC status'));
+      updateParams.push(status);
+      updateFields += ', status=$' + updateParams.length;
+    }
     updateParams.push(id);
 
-    const result = await db.query(
-      `UPDATE omc SET ${updateFields} WHERE id = $${updateParams.length} RETURNING id, name, location, contact, status, created_at`,
-      updateParams
-    );
-    if (result.rows.length === 0) return res.status(404).json(new ApiResponse(404, null, 'OMC not found'));
-    
-    // Also update the user's password ONLY if a new raw password was supplied
-    if (isNewRawPassword) {
-      const salt = await bcrypt.genSalt(10);
-      const hashedPassword = await bcrypt.hash(contact_password.trim(), salt);
-      await db.query(
-        'UPDATE users SET password = $1, username = $2 WHERE omc_id = $3 AND role = $4',
-        [hashedPassword, cleanContact, id, 'OMC Admin']
+    const result = await db.transaction(async client => {
+      const previous = await client.query('SELECT contact FROM omc WHERE id=$1 FOR UPDATE',[id]);
+      if (!previous.rowCount) throw Object.assign(new Error('OMC not found'), { statusCode: 404 });
+      const previousContact = previous.rows[0].contact;
+      const result = await client.query(
+        `UPDATE omc SET ${updateFields} WHERE id = $${updateParams.length} RETURNING id, name, location, contact, status, created_at`,
+        updateParams
       );
-    } else {
-      await db.query(
-        'UPDATE users SET username = $1 WHERE omc_id = $2 AND role = $3',
-        [cleanContact, id, 'OMC Admin']
-      );
-    }
-    
+      if (!result.rowCount) throw Object.assign(new Error('OMC not found'), { statusCode: 404 });
+
+      // Also update the user's password ONLY if a new raw password was supplied
+      if (isNewRawPassword) {
+        const salt = await bcrypt.genSalt(10);
+        const hashedPassword = await bcrypt.hash(contact_password.trim(), salt);
+        if (previousContact) {
+          await client.query(
+            'UPDATE users SET refresh_token=NULL, password = $1, username = $2 WHERE omc_id = $3 AND role = $4 AND username=$5',
+            [hashedPassword, cleanContact, id, 'OMC Admin', previousContact]
+          );
+        } else {
+          await client.query(
+            'UPDATE users SET refresh_token=NULL, password = $1, username = $2 WHERE omc_id = $3 AND role = $4',
+            [hashedPassword, cleanContact, id, 'OMC Admin']
+          );
+        }
+      } else if (previousContact) {
+        await client.query(
+          'UPDATE users SET username = $1 WHERE omc_id = $2 AND role = $3 AND username=$4',
+          [cleanContact, id, 'OMC Admin', previousContact]
+        );
+      } else {
+        await client.query(
+          'UPDATE users SET username = $1 WHERE omc_id = $2 AND role = $3',
+          [cleanContact, id, 'OMC Admin']
+        );
+      }
+      if (status === 'Inactive') {
+        await client.query("UPDATE users SET refresh_token=NULL WHERE omc_id=$1 OR ro_id IN (SELECT id FROM ro WHERE omc_id=$1)", [id]);
+        await client.query("UPDATE machines SET status='Inactive' WHERE ro_id IN (SELECT id FROM ro WHERE omc_id=$1)", [id]);
+      }
+      return result;
+    });
+
+    req.app.get('io')?.in('access_omc_' + id).disconnectSockets(true);
     res.status(200).json(new ApiResponse(200, result.rows[0], 'OMC updated successfully'));
   } catch (error) {
     if (error.code === '23505') {
@@ -206,52 +243,67 @@ exports.deleteOMC = async (req, res, next) => {
   try {
     const { id } = req.params;
     
-    const omcCheck = await db.query('SELECT * FROM omc WHERE id = $1', [id]);
-    if (omcCheck.rows.length === 0) return res.status(404).json(new ApiResponse(404, null, 'OMC not found'));
-    const omc = omcCheck.rows[0];
+    await db.transaction(async client => {
+      const locked = await client.query('SELECT id FROM omc WHERE id=$1 FOR UPDATE', [id]);
+      if (!locked.rowCount) throw Object.assign(new Error('OMC not found'), {statusCode: 404});
+      await client.query(`
+        DELETE FROM telemetry_history
+        WHERE LOWER(machine_name) IN (
+          SELECT LOWER(name) FROM machines WHERE ro_id IN (SELECT id FROM ro WHERE omc_id = $1)
+        )
+      `, [id]);
 
-    // Cascading delete
-    // 1. Delete telemetry history for machines under this OMC's ROs
-    await db.query(`
-      DELETE FROM telemetry_history 
-      WHERE machine_name IN (
-        SELECT name FROM machines WHERE ro_id IN (SELECT id FROM ro WHERE omc_id = $1)
-      )
-    `, [id]);
+      await client.query(`
+        DELETE FROM footfall_history
+        WHERE machine_id IN (SELECT id FROM machines WHERE ro_id IN (SELECT id FROM ro WHERE omc_id = $1))
+           OR LOWER(machine_name) IN (SELECT LOWER(name) FROM machines WHERE ro_id IN (SELECT id FROM ro WHERE omc_id = $1))
+      `, [id]);
 
-    // 2. Delete alerts linked to machines under ROs under this OMC
-    await db.query(`
-      DELETE FROM alerts 
-      WHERE machine_id IN (
-        SELECT id FROM machines WHERE ro_id IN (SELECT id FROM ro WHERE omc_id = $1)
-      )
-    `, [id]);
+      // 2. Delete alerts linked to machines under ROs under this OMC
+      await client.query(`
+        DELETE FROM alerts
+        WHERE machine_id IN (
+          SELECT id FROM machines WHERE ro_id IN (SELECT id FROM ro WHERE omc_id = $1)
+        )
+      `, [id]);
 
-    // 3. Delete machines under ROs under this OMC
-    await db.query(`
-      DELETE FROM machines 
-      WHERE ro_id IN (SELECT id FROM ro WHERE omc_id = $1)
-    `, [id]);
+      // 2.5 Clean up feedbacks and reset consumed QR manuals linked to deleted machines under this OMC
+      await client.query(`
+        DELETE FROM feedbacks
+        WHERE omc_id = $1
+           OR ro_id IN (SELECT id FROM ro WHERE omc_id = $1)
+           OR machine_id IN (SELECT id FROM machines WHERE ro_id IN (SELECT id FROM ro WHERE omc_id = $1))
+      `, [id]);
 
-    // 4. Delete users linked to ROs under this OMC (by ro_id or RO contacts)
-    await db.query(`
-      DELETE FROM users 
-      WHERE ro_id IN (SELECT id FROM ro WHERE omc_id = $1)
-         OR (username IS NOT NULL AND username IN (SELECT contact FROM ro WHERE omc_id = $1 AND contact IS NOT NULL))
-    `, [id]);
+      await client.query(`
+        UPDATE machine_manuals
+        SET is_used = FALSE,
+            used_by_user_id = NULL,
+            assigned_ro_id = NULL,
+            assigned_machine_db_id = NULL,
+            used_at = NULL
+        WHERE assigned_ro_id IN (SELECT id FROM ro WHERE omc_id = $1)
+           OR assigned_machine_db_id IN (SELECT id FROM machines WHERE ro_id IN (SELECT id FROM ro WHERE omc_id = $1))
+      `, [id]);
 
-    // 5. Delete ROs under this OMC
-    await db.query('DELETE FROM ro WHERE omc_id = $1', [id]);
+      // 3. Delete machines under ROs under this OMC
+      await client.query(`
+        DELETE FROM machines
+        WHERE ro_id IN (SELECT id FROM ro WHERE omc_id = $1)
+      `, [id]);
 
-    // 6. Delete OMC Admin users (by omc_id or OMC contact)
-    if (omc.contact) {
-      await db.query('DELETE FROM users WHERE omc_id = $1 OR username = $2', [id, omc.contact]);
-    } else {
-      await db.query('DELETE FROM users WHERE omc_id = $1', [id]);
-    }
-    
-    // 7. Delete OMC record
-    await db.query('DELETE FROM omc WHERE id = $1', [id]);
+      await client.query('DELETE FROM users WHERE ro_id IN (SELECT id FROM ro WHERE omc_id=$1)', [id]);
+
+      // 5. Delete ROs under this OMC
+      await client.query('DELETE FROM ro WHERE omc_id = $1', [id]);
+
+      await client.query('DELETE FROM users WHERE omc_id = $1', [id]);
+
+      // 7. Delete OMC record
+      await client.query('DELETE FROM omc WHERE id = $1', [id]);
+    });
+
+    req.app.get('io')?.in('access_omc_' + id).disconnectSockets(true);
     res.status(200).json(new ApiResponse(200, null, 'OMC and all associated ROs, machines, and user accounts deleted successfully'));
   } catch (error) { next(error); }
 };

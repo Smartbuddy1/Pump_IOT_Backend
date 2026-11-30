@@ -1,12 +1,12 @@
 const db = require('./config/db');
 const bcrypt = require('bcrypt');
 
-const initDatabase = async () => {
-  try {
+const initDatabase = () => db.transaction(async (client) => {
+    await client.query("SELECT pg_advisory_xact_lock(738147)");
     console.log('Connecting and creating tables...');
 
     // 1. OMC table
-    await db.query(`
+    await client.query(`
       CREATE TABLE IF NOT EXISTS omc (
         id SERIAL PRIMARY KEY,
         name VARCHAR(255) NOT NULL,
@@ -19,7 +19,7 @@ const initDatabase = async () => {
     `);
 
     // 2. RO table
-    await db.query(`
+    await client.query(`
       CREATE TABLE IF NOT EXISTS ro (
         id SERIAL PRIMARY KEY,
         name VARCHAR(255) NOT NULL,
@@ -33,7 +33,7 @@ const initDatabase = async () => {
     `);
 
     // 3. Users table
-    await db.query(`
+    await client.query(`
       CREATE TABLE IF NOT EXISTS users (
         id SERIAL PRIMARY KEY,
         username VARCHAR(100) UNIQUE NOT NULL,
@@ -47,7 +47,7 @@ const initDatabase = async () => {
     `);
 
     // 4. Machines table
-    await db.query(`
+    await client.query(`
       CREATE TABLE IF NOT EXISTS machines (
         id SERIAL PRIMARY KEY,
         name VARCHAR(255) NOT NULL,
@@ -55,13 +55,13 @@ const initDatabase = async () => {
         type VARCHAR(100),
         status VARCHAR(50) DEFAULT 'Inactive',
         health_score INTEGER DEFAULT 100,
-        live_temp VARCHAR(50) DEFAULT '0',
-        live_water VARCHAR(50) DEFAULT '0',
-        live_humidity VARCHAR(50) DEFAULT '0',
-        live_odour VARCHAR(50) DEFAULT '0',
-        live_nh3 VARCHAR(50) DEFAULT '0',
-        live_h2s VARCHAR(50) DEFAULT '0',
-        live_smoke VARCHAR(50) DEFAULT '0',
+        live_temp VARCHAR(50),
+        live_water VARCHAR(50),
+        live_humidity VARCHAR(50),
+        live_odour VARCHAR(50),
+        live_nh3 VARCHAR(50),
+        live_h2s VARCHAR(50),
+        live_smoke VARCHAR(50),
         wifi_name VARCHAR(255),
         wifi_password VARCHAR(255),
         install_date VARCHAR(50),
@@ -88,9 +88,9 @@ const initDatabase = async () => {
       );
 
       ALTER TABLE machines
-        ADD COLUMN IF NOT EXISTS live_nh3 VARCHAR(50) DEFAULT '0',
-        ADD COLUMN IF NOT EXISTS live_h2s VARCHAR(50) DEFAULT '0',
-        ADD COLUMN IF NOT EXISTS live_smoke VARCHAR(50) DEFAULT '0',
+        ADD COLUMN IF NOT EXISTS live_nh3 VARCHAR(50),
+        ADD COLUMN IF NOT EXISTS live_h2s VARCHAR(50),
+        ADD COLUMN IF NOT EXISTS live_smoke VARCHAR(50),
         ADD COLUMN IF NOT EXISTS wifi_name VARCHAR(255),
         ADD COLUMN IF NOT EXISTS wifi_password VARCHAR(255),
         ADD COLUMN IF NOT EXISTS install_date VARCHAR(50),
@@ -112,10 +112,19 @@ const initDatabase = async () => {
         ADD COLUMN IF NOT EXISTS smoke_limit_danger VARCHAR(50) DEFAULT '300',
         ADD COLUMN IF NOT EXISTS water_level_trigger VARCHAR(50) DEFAULT 'Low',
         ADD COLUMN IF NOT EXISTS last_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP;
+
+      ALTER TABLE machines
+        ALTER COLUMN live_temp DROP DEFAULT,
+        ALTER COLUMN live_water DROP DEFAULT,
+        ALTER COLUMN live_humidity DROP DEFAULT,
+        ALTER COLUMN live_odour DROP DEFAULT,
+        ALTER COLUMN live_nh3 DROP DEFAULT,
+        ALTER COLUMN live_h2s DROP DEFAULT,
+        ALTER COLUMN live_smoke DROP DEFAULT;
     `);
 
     // 5. Alerts table
-    await db.query(`
+    await client.query(`
       CREATE TABLE IF NOT EXISTS alerts (
         id SERIAL PRIMARY KEY,
         machine_id INTEGER REFERENCES machines(id) ON DELETE CASCADE,
@@ -127,7 +136,7 @@ const initDatabase = async () => {
     `);
 
     // 6. Telemetry History table
-    await db.query(`
+    await client.query(`
       CREATE TABLE IF NOT EXISTS telemetry_history (
         id SERIAL PRIMARY KEY,
         machine_name VARCHAR(50) NOT NULL,
@@ -140,23 +149,57 @@ const initDatabase = async () => {
         smoke NUMERIC,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
       );
-      ALTER TABLE telemetry_history ADD COLUMN IF NOT EXISTS smoke NUMERIC;
+      ALTER TABLE telemetry_history
+        ADD COLUMN IF NOT EXISTS nh3 NUMERIC,
+        ADD COLUMN IF NOT EXISTS h2s NUMERIC,
+        ADD COLUMN IF NOT EXISTS smoke NUMERIC;
+      DO $$ BEGIN
+        IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=current_schema()
+          AND table_name='telemetry_history' AND column_name='machine_name' AND character_maximum_length < 255) THEN
+          ALTER TABLE telemetry_history ALTER COLUMN machine_name TYPE VARCHAR(255);
+        END IF;
+      END $$;
     `);
 
     // 6.5. Dedicated Footfall History table (PERSON_IN events)
-    await db.query(`
+    await client.query(`
       CREATE TABLE IF NOT EXISTS footfall_history (
         id SERIAL PRIMARY KEY,
-        machine_name VARCHAR(100) NOT NULL,
+        machine_name VARCHAR(255) NOT NULL,
         machine_id INTEGER REFERENCES machines(id) ON DELETE CASCADE,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
       );
+      DO $$ BEGIN
+        IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=current_schema()
+          AND table_name='footfall_history' AND column_name='machine_name' AND character_maximum_length < 255) THEN
+          ALTER TABLE footfall_history ALTER COLUMN machine_name TYPE VARCHAR(255);
+        END IF;
+        UPDATE footfall_history
+        SET machine_id = NULL
+        WHERE machine_id IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM machines m WHERE m.id = footfall_history.machine_id);
+        IF NOT EXISTS (
+          SELECT 1
+          FROM information_schema.table_constraints tc
+          JOIN information_schema.key_column_usage kcu ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema
+          JOIN information_schema.constraint_column_usage ccu ON tc.constraint_name = ccu.constraint_name AND tc.table_schema = ccu.table_schema
+          WHERE tc.constraint_type = 'FOREIGN KEY'
+            AND tc.table_schema = current_schema()
+            AND tc.table_name = 'footfall_history'
+            AND kcu.column_name = 'machine_id'
+            AND ccu.table_name = 'machines'
+        ) THEN
+          ALTER TABLE footfall_history
+            ADD CONSTRAINT fk_footfall_history_machine_id
+            FOREIGN KEY (machine_id) REFERENCES machines(id) ON DELETE CASCADE;
+        END IF;
+      END $$;
       CREATE INDEX IF NOT EXISTS idx_footfall_history_machine_date ON footfall_history (machine_name, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_footfall_history_created_at ON footfall_history (created_at DESC);
     `);
 
     // 7. Feedbacks table
-    await db.query(`
+    await client.query(`
       CREATE TABLE IF NOT EXISTS feedbacks (
         id SERIAL PRIMARY KEY,
         machine_id INTEGER REFERENCES machines(id) ON DELETE SET NULL,
@@ -173,71 +216,40 @@ const initDatabase = async () => {
     `);
 
     // 8. Performance Indexes
-    await db.query(`
+    await client.query(`
       CREATE INDEX IF NOT EXISTS idx_telemetry_machine_date ON telemetry_history (machine_name, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_telemetry_created_at ON telemetry_history (created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_machines_ro_id ON machines (ro_id);
-      CREATE INDEX IF NOT EXISTS idx_machines_name ON machines (name);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_machine_serial_unique ON machines (LOWER(name));
       CREATE INDEX IF NOT EXISTS idx_ro_omc_id ON ro (omc_id);
       CREATE INDEX IF NOT EXISTS idx_alerts_machine_status ON alerts (machine_id, status);
       CREATE INDEX IF NOT EXISTS idx_alerts_timestamp ON alerts (timestamp DESC);
+      DO $$ BEGIN
+        IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=current_schema()
+          AND table_name='feedbacks' AND column_name='machine_name' AND character_maximum_length < 255) THEN
+          ALTER TABLE feedbacks ALTER COLUMN machine_name TYPE VARCHAR(255);
+        END IF;
+      END $$;
       CREATE INDEX IF NOT EXISTS idx_feedbacks_machine_id ON feedbacks (machine_id);
       CREATE INDEX IF NOT EXISTS idx_feedbacks_ro_omc ON feedbacks (ro_id, omc_id);
     `);
 
     console.log('All tables and indexes verified/created successfully! 🚀');
 
-    // Seed default Super Admin user if not exists
-    const adminCheck = await db.query("SELECT * FROM users WHERE username = '9284188705'");
-    if (adminCheck.rows.length === 0) {
-      const salt = await bcrypt.genSalt(10);
-      const hashedPassword = await bcrypt.hash('Akshay@123', salt);
-      await db.query(
-        "INSERT INTO users (username, password, role) VALUES ($1, $2, 'Super Admin')",
-        ['9284188705', hashedPassword]
-      );
-      console.log('Default Super Admin account seeded (9284188705 / Akshay@123).');
+    const admins = await client.query("SELECT id FROM users WHERE role = 'Super Admin' LIMIT 1");
+    if (!admins.rowCount) {
+      const username = process.env.BOOTSTRAP_ADMIN_USERNAME;
+      const password = process.env.BOOTSTRAP_ADMIN_PASSWORD;
+      if (!username || !password || password.length < 12) {
+        throw new Error('First startup requires BOOTSTRAP_ADMIN_USERNAME and a BOOTSTRAP_ADMIN_PASSWORD of at least 12 characters');
+      }
+      await client.query("INSERT INTO users (username, password, role) VALUES ($1,$2,'Super Admin')",
+        [username, await bcrypt.hash(password, 12)]);
     }
+});
 
-    // Seed initial OMC & RO & Machine if empty
-    const omcCheck = await db.query('SELECT COUNT(*) FROM omc');
-    if (parseInt(omcCheck.rows[0].count) === 0) {
-      // Hash passwords before storing (security fix)
-      const saltSeed = await bcrypt.genSalt(10);
-      const hashedNilam = await bcrypt.hash('Nilam@123', saltSeed);
-      const hashedShital = await bcrypt.hash('Shital@123', saltSeed);
-
-      const omcRes = await db.query(
-        "INSERT INTO omc (name, location, contact, contact_password, status) VALUES ($1, $2, $3, $4, $5) RETURNING id",
-        ['IOCL', 'Mumbai', '8767955438', hashedNilam, 'Active']
-      );
-      const omcId = omcRes.rows[0].id;
-
-      // Also create OMC Admin user
-      await db.query(
-        "INSERT INTO users (username, password, role, omc_id) VALUES ($1, $2, 'OMC Admin', $3) ON CONFLICT (username) DO NOTHING",
-        ['8767955438', hashedNilam, omcId]
-      );
-
-      const roRes = await db.query(
-        "INSERT INTO ro (name, omc_id, location, contact, contact_password, status) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
-        ['Mumbai Central RO', omcId, 'Mumbai South', '8010209983', hashedShital, 'Active']
-      );
-      const roId = roRes.rows[0].id;
-
-      await db.query(
-        "INSERT INTO machines (name, ro_id, type, status, health_score, live_temp, live_water, live_humidity, live_odour) VALUES ('SBP2T101', $1, 'Dispenser', 'Online', 100, '25', '0.2', '45', '0.01')",
-        [roId]
-      );
-      console.log('Sample OMC, RO and Machine seeded! ⛽');
-    }
-
-    console.log('Database initialization completed successfully! 🎉');
-    process.exit(0);
-  } catch (error) {
-    console.error('Error initializing database:', error);
-    process.exit(1);
-  }
-};
-
-initDatabase();
+module.exports = initDatabase;
+if (require.main === module) {
+  initDatabase().catch(error => { console.error(error.message); process.exitCode = 1; })
+    .finally(() => db.pool.end());
+}

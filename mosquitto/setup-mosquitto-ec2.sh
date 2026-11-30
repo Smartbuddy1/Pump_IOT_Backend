@@ -1,36 +1,20 @@
-#!/bin/bash
-# ================================================================
-#  Install and Setup Eclipse Mosquitto on Ubuntu EC2
-#  Run: chmod +x setup-mosquitto-ec2.sh && sudo ./setup-mosquitto-ec2.sh
-# ================================================================
-
-set -e
-
-echo "🚀 Installing Mosquitto MQTT Broker..."
-
-sudo apt update
-sudo apt install -y mosquitto mosquitto-clients
-
-echo "⚙️ Configuring Mosquitto..."
-
-# Copy petroleum-iot configuration
-sudo cp mosquitto.conf /etc/mosquitto/conf.d/petroleum-iot.conf
-
-# Set permissions
-sudo chown -R mosquitto:mosquitto /var/lib/mosquitto /var/log/mosquitto
-
-# Enable and restart service
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+sudo apt-get update
+sudo apt-get install -y mosquitto mosquitto-clients
+sudo install -m 640 -o root -g mosquitto acl /etc/mosquitto/omc-acl
+sudo touch /etc/mosquitto/omc-passwords
+sudo chown root:mosquitto /etc/mosquitto/omc-passwords
+sudo chmod 640 /etc/mosquitto/omc-passwords
+sudo mosquitto_passwd -H sha512-pbkdf2 /etc/mosquitto/omc-passwords omc-service
+# The distribution's main configuration already declares logging and persistence.
+sudo tee /etc/mosquitto/conf.d/petroleum-iot.conf >/dev/null <<'CONF'
+listener 1883 0.0.0.0
+allow_anonymous false
+password_file /etc/mosquitto/omc-passwords
+acl_file /etc/mosquitto/omc-acl
+CONF
 sudo systemctl enable mosquitto
 sudo systemctl restart mosquitto
-
-echo "✅ Mosquitto Status:"
-sudo systemctl status mosquitto --no-pager
-
-echo ""
-echo "🎉 Mosquitto MQTT Broker is now running on:"
-echo "   - Port 1883 (Standard MQTT for IoT Hardware)"
-echo "   - Port 9001 (WebSockets MQTT for Web Clients)"
-echo ""
-echo "⚠️ Make sure AWS EC2 Security Group allows Inbound:"
-echo "   - Custom TCP Port 1883 (Source: 0.0.0.0/0 or pump IP)"
-echo "   - Custom TCP Port 9001 (Source: 0.0.0.0/0)"
+sudo systemctl is-active mosquitto

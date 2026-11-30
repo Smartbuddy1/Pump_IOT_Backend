@@ -1,0 +1,210 @@
+"""Exercise the normal HTTP and MQTT flows against a disposable local stack."""
+import json
+import os
+import secrets
+import shutil
+import socket
+import subprocess
+import tempfile
+import time
+from contextlib import ExitStack
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, build_opener, ProxyHandler
+
+ROOT = Path(__file__).resolve().parents[1]
+HTTP = build_opener(ProxyHandler({}))
+FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def binary(name, directory=None):
+    path = shutil.which(name, path=directory) if directory else shutil.which(name)
+    if not path:
+        raise RuntimeError(f"Missing {name}. Set PG_BIN or MOSQUITTO_BIN to its binary directory.")
+    return path
+
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def wait_for(check, message):
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        try:
+            if check():
+                return
+        except (URLError, ConnectionError):
+            pass
+        time.sleep(0.1)
+    raise AssertionError(message)
+
+
+def run_test(tmp, stack):
+    pg_bin = os.getenv("PG_BIN")
+    broker_bin = os.getenv("MOSQUITTO_BIN")
+    pgctl = binary("pg_ctl", pg_bin)
+    pg, broker, api = free_port(), free_port(), free_port()
+    data = tmp / "pg"
+    app = tmp / "app"
+    app.mkdir()
+    for folder in ["config","controllers","middlewares","routes","services","utils","validators"]:
+        shutil.copytree(ROOT / folder, app / folder)
+    for file in ["init_db.js","server.js"]:
+        shutil.copy2(ROOT / file, app / file)
+    password = secrets.token_urlsafe(24)
+    serial = "TESTOMC001"
+    env = dict(os.environ, NODE_PATH=str(ROOT / "node_modules"), NODE_ENV="test",
+               HOST="127.0.0.1", PORT=str(api), DB_HOST="127.0.0.1", DB_PORT=str(pg),
+               DB_NAME="postgres", DB_USER="omc_test", DB_PASSWORD=password, DATABASE_URL="",
+               PGPASSWORD=password, DB_SSL="false", JWT_SECRET=secrets.token_hex(32),
+               JWT_REFRESH_SECRET=secrets.token_hex(32), MQTT_USERNAME="omc-service",
+               MQTT_PASSWORD=password, MQTT_BROKER=f"mqtt://127.0.0.1:{broker}",
+               BOOTSTRAP_ADMIN_USERNAME="9000000001", BOOTSTRAP_ADMIN_PASSWORD=password)
+
+    def command(args, **options):
+        return subprocess.run(args, env=env, cwd=tmp, check=True, timeout=60,
+                              creationflags=FLAGS, **options)
+
+    def start(args, cwd):
+        log = stack.enter_context((tmp / (Path(args[0]).stem + ".log")).open("w"))
+        process = subprocess.Popen(args, cwd=cwd, env=env, stdout=log, stderr=log, creationflags=FLAGS)
+        def stop():
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+        stack.callback(stop)
+
+    pwfile = tmp / "init-password"
+    pwfile.write_text(password)
+    command([binary("initdb", pg_bin), "-D", data, "-U", "omc_test", "--auth=scram-sha-256",
+             "--pwfile", pwfile, "--no-sync", "-E", "UTF8", "--locale=C"], stdout=subprocess.DEVNULL)
+    pwfile.unlink()
+    command([pgctl, "-D", data, "-l", tmp / "postgres.log", "-w", "-o",
+             f"-h 127.0.0.1 -p {pg} -c timezone=UTC", "start"], stdout=subprocess.DEVNULL)
+    stack.callback(command, [pgctl, "-D", data, "-w", "-m", "fast", "stop"], stdout=subprocess.DEVNULL)
+    passwords = tmp / "passwords"
+    for user in ["omc-service", serial]:
+        command([binary("mosquitto_passwd", broker_bin), "-H", "sha512-pbkdf2", *([] if passwords.exists() else ["-c"]),
+                 "-b", passwords, user, password], stdout=subprocess.DEVNULL)
+    conf = tmp / "broker.conf"
+    conf.write_text(f"listener {broker} 127.0.0.1\nallow_anonymous false\npassword_file {passwords.as_posix()}\n"
+                    f"acl_file {(ROOT / 'mosquitto/acl').as_posix()}\n")
+    start([binary("mosquitto", broker_bin), "-c", conf], tmp)
+    start([binary("node"), "server.js"], app)
+
+    def request(path, body=None, token=None, method=None, status=200, cookie=None):
+        headers = {"Content-Type": "application/json"}
+        if token:
+            headers["Authorization"] = "Bearer " + token
+        if cookie:
+            headers["Cookie"] = cookie
+        req = Request(f"http://127.0.0.1:{api}" + path,
+                      data=json.dumps(body).encode() if body is not None else None,
+                      headers=headers, method=method)
+        try:
+            res = HTTP.open(req, timeout=4)
+        except HTTPError as err:
+            res = err
+        with res:
+            payload = json.loads(res.read() or b"{}")
+            assert res.status == status, (path, res.status, payload.get("data") if res.status == 422 else payload.get("message"))
+            return payload, res.headers.get("Set-Cookie", "").split(";")[0]
+
+    def call(path, **kwargs):
+        return request("/api/v1" + path, **kwargs)[0].get("data")
+
+    def ready():
+        try:
+            return request("/api/health")[0]["success"]
+        except AssertionError:
+            return False
+
+    wait_for(ready, "Database initialization or authenticated MQTT subscription failed")
+    admin = call("/auth/login", body={"username":"9000000001","password":password})["token"]
+    omc = call("/omc", body=dict(name="Test OMC",location="Test",contact="9000000002",
+                                  contact_password=password), token=admin,status=201)
+    ro = call("/ro", body=dict(name="Test RO",omc_id=omc["id"],location="Test",contact="9000000003",
+                                contact_password=password), token=admin,status=201)
+    login, cookie = request("/api/v1/auth/login", {"username":"9000000003","password":password})
+    manager = login["data"]["token"]
+    qr = call("/manuals", body={"machineId":serial}, token=admin,status=201)["qr_token"]
+    call("/manuals/verify?token=" + qr, token=manager)
+    call("/machines",body=dict(name="MISMATCH",ro_id=ro["id"],qrToken=qr),token=manager,status=400)
+    machine = call("/machines",body=dict(name=serial,ro_id=ro["id"],status="Active",qrToken=qr,
+                                         temp_limit_danger="30"),token=manager,status=201)
+    call("/feedback/public", body={"machineId":serial,"rating":5},status=201)
+    assert len(call("/feedback", token=manager)) == 1
+    call("/feedback/machine/UNKNOWN",status=404)
+
+    def publish(message):
+        command([binary("mosquitto_pub",broker_bin), "-h","127.0.0.1","-p",str(broker),
+                 "-u",serial,"-P",password,"-t","petroleum/iot/telemetry/"+serial,"-m",message])
+    publish(serial+",PERSON_IN")
+    publish(json.dumps({"machine_id":serial,"temperature":31}))
+    wait_for(lambda: len(call("/analytics/readings",token=manager)) == 1, "Telemetry missing")
+    reading = call("/analytics/readings",token=manager)[0]
+    assert reading["humidity"] is None and reading["water"] is None
+    assert call("/machines",token=manager)[0]["visits"] == 1
+    assert any("Temperature" in row["message"] for row in call("/alerts",token=manager))
+    assert call("/analytics/dashboard-stats",token=manager)["todayUsers"] == 1
+    assert len(call("/analytics/footfall-readings?roId="+str(ro["id"]),token=admin)) == 1
+    assert len(call("/analytics/history?omcId="+str(omc["id"]),token=admin)) == 7
+    assert len(call("/analytics/sensor-reports",token=manager)) == 1
+    assert len(call("/analytics/footfall-reports",token=manager)) == 1
+    call("/auth/register",body=dict(username="testoperator",password=password,role="Operator",
+                                    ro_id=ro["id"]),token=admin,status=201)
+    operator = call("/auth/login",body=dict(username="testoperator",password=password))["token"]
+    assert call("/machines",token=operator)[0]["id"] == machine["id"]
+    other = call("/omc", body=dict(name="Other OMC",location="Test",contact="9000000004",
+                                   contact_password=password),token=admin,status=201)
+    other_ro = call("/ro",body=dict(name="Other RO",omc_id=other["id"],location="Test",
+                                    contact="9000000005",contact_password=password),token=admin,status=201)
+    other_manager = call("/auth/login",body=dict(username="9000000005",password=password))["token"]
+    assert call("/machines",token=other_manager) == []
+    assert call("/analytics/dashboard-stats",token=other_manager)["todayUsers"] == 0
+    assert call("/alerts",token=other_manager) == []
+    own_admin = call("/auth/login",body=dict(username="9000000002",password=password))["token"]
+    call("/machines/"+str(machine["id"]),method="PUT",token=own_admin,status=403,
+         body=dict(name=serial,ro_id=other_ro["id"],status="Active"))
+    if os.getenv("OMC_BROWSER_TEST") == "1":
+        frontend = ROOT.parent / "Pump_IOT_Frontend"
+        browser_env = dict(env, OMC_TEST_API=f"http://127.0.0.1:{api}", OMC_TEST_PASSWORD=password,
+                           OMC_TEST_MQTT_PORT=str(broker), OMC_TEST_PUBLISHER=binary("mosquitto_pub",broker_bin))
+        browser = subprocess.run([binary("node"),"test/dashboard.mjs"],cwd=frontend,env=browser_env,
+                       timeout=90,creationflags=FLAGS,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,
+                       text=True)
+        print(browser.stdout, flush=True)
+        browser.check_returncode()
+        login, cookie = request("/api/v1/auth/login", {"username":"9000000003","password":password})
+        manager = login["data"]["token"]
+    # Exercise updates using the normal dashboards' roles and required fields.
+    call("/machines/"+str(machine["id"]),method="PUT",token=admin,
+         body=dict(name=serial, ro_id=ro["id"], status="Active", temp_limit_danger="40"))
+    call("/ro/"+str(ro["id"]),method="PUT",token=admin,
+         body=dict(name="Renamed RO",omc_id=omc["id"],location="Test",contact="9000000003",status="Active"))
+    call("/omc/"+str(omc["id"]),method="PUT",token=admin,
+         body=dict(name="Renamed OMC",location="Test",contact="9000000002",status="Active"))
+    assert call("/machines",token=operator)[0]["ro_name"] == "Renamed RO"
+    assert len(call("/machines",token=manager)) == 1
+    request("/api/v1/auth/logout",{},cookie=cookie)
+    request("/api/v1/machines",token=manager,status=401)
+    call("/omc/"+str(omc["id"]),method="PUT",token=admin,
+         body=dict(name="Renamed OMC",location="Test",contact="9000000002",status="Inactive"))
+    request("/api/v1/machines",token=operator,status=401)
+    call("/machines/"+str(machine["id"]),method="DELETE",token=admin)
+    call("/ro/"+str(ro["id"]),method="DELETE",token=admin)
+    call("/omc/"+str(omc["id"]),method="DELETE",token=admin)
+    assert call("/omc",token=admin)[0]["id"] == other["id"]
+    print("Passed startup, login, registration, assignment, feedback, authenticated telemetry, alerts, reports, logout and deletion.")
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(prefix="omc-test-") as temp, ExitStack() as stack:
+        run_test(Path(temp),stack)

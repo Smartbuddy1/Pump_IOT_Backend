@@ -9,8 +9,11 @@ const {
   getFootfallReadings
 } = require('../controllers/analyticsController');
 const { protect } = require('../middlewares/authMiddleware');
+const { validate } = require('../middlewares/validationMiddleware');
+const { scalarQueryGuard } = require('../validators/paramValidators');
 
 router.use(protect); // Protect analytics routes
+router.use(scalarQueryGuard(['machineId', 'startDate', 'endDate', 'days', 'beforeId', 'limit']), validate);
 
 router.get('/history', getTelemetryHistory);
 router.get('/dashboard-stats', getDashboardStats);

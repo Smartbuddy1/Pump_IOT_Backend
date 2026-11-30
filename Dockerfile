@@ -1,20 +1,17 @@
-# Production Dockerfile for Pump IoT Backend
-FROM node:20-alpine AS builder
-
+FROM node:24-alpine
 WORKDIR /app
-
-# Copy dependency manifests
-COPY package*.json ./
-RUN npm ci --only=production
-
-# Copy application source
-COPY . .
-
-# Use non-root node user for enterprise container security
-USER node
-
-EXPOSE 5000
-
 ENV NODE_ENV=production
-
+COPY package*.json ./
+RUN npm ci --omit=dev
+COPY server.js init_db.js alter_db.js ./
+COPY config ./config
+COPY controllers ./controllers
+COPY middlewares ./middlewares
+COPY routes ./routes
+COPY services ./services
+COPY utils ./utils
+COPY validators ./validators
+RUN mkdir -p logs && chown node:node logs
+USER node
+EXPOSE 5000
 CMD ["node", "server.js"]

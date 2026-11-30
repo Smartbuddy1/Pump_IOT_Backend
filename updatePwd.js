@@ -11,8 +11,9 @@ const client = new Client({
 async function run() {
   await client.connect();
   const salt = await bcrypt.genSalt(10);
-  const hash = await bcrypt.hash('Akshay@123', salt);
-  await client.query('UPDATE users SET password = $1 WHERE username = $2', [hash, '9284188705']);
+  if (!process.env.RESET_USERNAME || !process.env.RESET_PASSWORD || process.env.RESET_PASSWORD.length < 12) throw new Error('Set RESET_USERNAME and RESET_PASSWORD');
+  const hash = await bcrypt.hash(process.env.RESET_PASSWORD, salt);
+  await client.query('UPDATE users SET password = $1, refresh_token=NULL WHERE username = $2', [hash, process.env.RESET_USERNAME]);
   console.log('Password updated.');
   await client.end();
 }

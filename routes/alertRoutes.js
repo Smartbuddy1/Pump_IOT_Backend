@@ -8,13 +8,14 @@ router.use(protect); // All alert routes require authentication
 
 const { validate } = require('../middlewares/validationMiddleware');
 const { alertValidation } = require('../validators/alertValidators');
+const { intIdParam } = require('../validators/paramValidators');
 
 router.route('/')
   .get(getAlerts)
-  .post(alertValidation, validate, createAlert); // In a real IoT setup, this might be a webhook from the device
+  .post(authorize('Super Admin', 'OMC Admin', 'RO Manager'), alertValidation, validate, createAlert);
 
 router.route('/:id')
-  .put(updateAlert)
-  .delete(authorize('Super Admin'), deleteAlert);
+  .put(authorize('Super Admin', 'OMC Admin', 'RO Manager'), updateAlert)
+  .delete(authorize('Super Admin'), intIdParam('id'), validate, deleteAlert);
 
 module.exports = router;

@@ -13,7 +13,7 @@ exports.ensureManualsTable = async () => {
   await db.query(`
     CREATE TABLE IF NOT EXISTS machine_manuals (
       id SERIAL PRIMARY KEY,
-      machine_id VARCHAR(100) NOT NULL,
+      machine_id VARCHAR(255) NOT NULL,
       qr_token VARCHAR(128) NOT NULL UNIQUE,
       machine_type VARCHAR(100) DEFAULT 'Dispenser',
       description TEXT,
@@ -24,7 +24,13 @@ exports.ensureManualsTable = async () => {
       used_at TIMESTAMPTZ,
       created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    )
+    );
+    DO $$ BEGIN
+      IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=current_schema()
+        AND table_name='machine_manuals' AND column_name='machine_id' AND character_maximum_length < 255) THEN
+        ALTER TABLE machine_manuals ALTER COLUMN machine_id TYPE VARCHAR(255);
+      END IF;
+    END $$;
   `);
   await db.query(`
     CREATE UNIQUE INDEX IF NOT EXISTS idx_machine_manuals_machine_id_lower
@@ -152,9 +158,12 @@ exports.createManual = async (req, res, next) => {
       [cleanId, qrToken, machineType, description, req.user?.id || null]
     );
 
-    logger.info(`[Manual] Super Admin ${req.user?.username} generated manual for ${cleanId} (${qrToken})`);
+    logger.info(`[Manual] Super Admin ${req.user?.username} generated manual for ${cleanId}`);
     res.status(201).json(new ApiResponse(201, insertRes.rows[0], 'Machine manual & unique QR generated successfully'));
   } catch (error) {
+    if (error.code === '23505') {
+      return res.status(409).json(new ApiResponse(409, null, 'Manual for this Machine ID already exists.'));
+    }
     next(error);
   }
 };
@@ -189,6 +198,9 @@ exports.verifyManualQr = async (req, res, next) => {
       manualRow = tokenRes.rows[0] || null;
       if (!manualRow) {
         return res.status(404).json(new ApiResponse(404, { valid: false }, 'Invalid or unrecognized Machine QR code'));
+      }
+      if (machineId && manualRow.machine_id.toLowerCase() !== machineId.toLowerCase()) {
+        return res.status(400).json(new ApiResponse(400, { valid: false }, 'QR token does not match the specified Machine ID'));
       }
     } else if (machineId) {
       const mIdRes = await db.query(
@@ -257,7 +269,7 @@ exports.verifyManualQr = async (req, res, next) => {
           valid: true,
           alreadyUsed: false,
           machineId: effectiveMachineId,
-          qrToken: manualRow?.qr_token || null,
+          qrToken: (token && manualRow?.qr_token === token) ? manualRow.qr_token : null,
           machineType: manualRow?.machine_type || 'Dispenser',
           description: manualRow?.description || null
         },

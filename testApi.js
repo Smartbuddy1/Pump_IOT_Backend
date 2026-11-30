@@ -5,13 +5,13 @@ async function testApi() {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
-                username: '9284188705',
-                password: 'admin123'
+                username: process.env.TEST_USERNAME,
+                password: process.env.TEST_PASSWORD
             })
         });
         const loginData = await loginRes.json();
-        console.log(loginData);
-        const token = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpZCI6MSwicm9sZSI6IlN1cGVyIEFkbWluIiwiaWF0IjoxNzkxNDM0Mzc0LCJleHAiOjE3OTE0Mzc5NzR9.98jhKwMR2_2jrUxJYyuhAG1PgYv9beGoCiQXPYJ3kZM';
+        console.log("Login status:", loginRes.status);
+        const token = loginData?.data?.token;
         if (!token) return;
         console.log("Got token.");
         
@@ -26,12 +26,12 @@ async function testApi() {
                 name: 'hp3',
                 location: 'niphad',
                 contact: '8796654568',
-                contact_password: '12345'
+                contact_password: process.env.TEST_CONTACT_PASSWORD
             })
         });
         const omcData = await omcRes.json();
         console.log("Response Status:", omcRes.status);
-        console.log("Response Body:", omcData);
+        console.log("Created:", omcData.success);
     } catch (e) {
         console.error("Error:", e);
     }

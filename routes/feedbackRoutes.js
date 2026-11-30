@@ -5,6 +5,8 @@ const {
   getPublicMachineDetails 
 } = require('../controllers/feedbackController');
 const { protect } = require('../middlewares/authMiddleware');
+const { validate } = require('../middlewares/validationMiddleware');
+const { scalarQueryGuard } = require('../validators/paramValidators');
 
 const router = express.Router();
 
@@ -33,6 +35,6 @@ router.post('/public', feedbackLimiter, submitFeedback);
 router.get('/machine/:machineId', qrLookupLimiter, getPublicMachineDetails);
 
 // Protected routes for dashboard viewing
-router.get('/', protect, getFeedbacks);
+router.get('/', protect, scalarQueryGuard(['beforeId', 'limit', 'machineId']), validate, getFeedbacks);
 
 module.exports = router;

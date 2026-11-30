@@ -23,9 +23,14 @@ winston.addColors(colors);
 // Choose the aspect of your log customizing the log format.
 const format = winston.format.combine(
   winston.format.timestamp({ format: 'YYYY-MM-DD HH:mm:ss:ms' }),
-  winston.format.printf(
-    (info) => `${info.timestamp} ${info.level}: ${info.message}`
-  )
+  winston.format.errors({ stack: true }),
+  winston.format.printf((info) => {
+    const { timestamp, level, message, stack, ...meta } = info;
+    const extra = Object.keys(meta).length ? ` ${JSON.stringify(meta)}` : '';
+    return stack
+      ? `${timestamp} ${level}: ${message}${extra}\n${stack}`
+      : `${timestamp} ${level}: ${message}${extra}`;
+  })
 );
 
 // Define which transports the logger must use to print out messages.
@@ -40,10 +45,14 @@ const transports = [
   new winston.transports.File({
     filename: path.join(__dirname, '../logs/error.log'),
     level: 'error',
+    maxsize: 10 * 1024 * 1024,
+    maxFiles: 5,
   }),
-  // Allow printing all the error message inside the all.log file
+  // Allow printing all log messages inside the all.log file
   new winston.transports.File({
     filename: path.join(__dirname, '../logs/all.log'),
+    maxsize: 10 * 1024 * 1024,
+    maxFiles: 5,
   }),
 ];
 

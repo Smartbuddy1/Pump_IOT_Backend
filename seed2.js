@@ -1,16 +1,33 @@
-const { Client } = require('pg');
-const client = new Client('postgres://postgres:Akshay@123@localhost:5432/petroleum_iot');
-client.connect();
-client.query("INSERT INTO omc (name, location) VALUES ('IOCL', 'Mumbai') RETURNING id", (err, res) => {
-    if (err) { console.error(err); client.end(); return; }
-    const omcId = res.rows[0].id;
-    client.query("INSERT INTO ro (name, omc_id, location, status) VALUES ('Mumbai RO', , 'Mumbai South', 'Active') RETURNING id", [omcId], (err, res2) => {
-        if (err) { console.error(err); client.end(); return; }
-        const roId = res2.rows[0].id;
-        client.query("INSERT INTO machines (name, ro_id, type, status, health_score, live_temp, live_water, live_humidity, live_odour) VALUES ('SBP2T101', , 'Dispenser', 'Online', 100, '0', '0', '0', '0')", [roId], (err, res3) => {
-            if (err) console.error(err);
-            else console.log('Seed data inserted');
-            client.end();
-        });
+const db = require('./config/db');
+
+async function seedSecondOutlet() {
+  try {
+    await db.transaction(async (client) => {
+      const omcRes = await client.query(
+        "INSERT INTO omc (name, location, status) VALUES ('IOCL', 'Mumbai', 'Active') RETURNING id"
+      );
+      const omcId = omcRes.rows[0].id;
+
+      const roRes = await client.query(
+        "INSERT INTO ro (name, omc_id, location, status) VALUES ('Mumbai RO', $1, 'Mumbai South', 'Active') RETURNING id",
+        [omcId]
+      );
+      const roId = roRes.rows[0].id;
+
+      await client.query(
+        `INSERT INTO machines (name, ro_id, type, status, health_score)
+         VALUES ('SBP2T101', $1, 'Dispenser', 'Active', 100)
+         ON CONFLICT (LOWER(name)) DO NOTHING`,
+        [roId]
+      );
     });
-});
+    console.log('Seed data inserted');
+  } catch (err) {
+    console.error('Seed error:', err.message);
+    process.exitCode = 1;
+  } finally {
+    await db.pool.end();
+  }
+}
+
+seedSecondOutlet();

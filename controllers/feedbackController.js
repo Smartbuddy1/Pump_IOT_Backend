@@ -18,8 +18,10 @@ exports.getPublicMachineDetails = async (req, res, next) => {
         m.ro_id, 
         r.name as ro_name, 
         r.location as ro_location, 
+        r.status as ro_status,
         o.id as omc_id, 
-        o.name as omc_name
+        o.name as omc_name,
+        o.status as omc_status
       FROM machines m
       LEFT JOIN ro r ON m.ro_id = r.id
       LEFT JOIN omc o ON r.omc_id = o.id
@@ -29,15 +31,20 @@ exports.getPublicMachineDetails = async (req, res, next) => {
     const result = await db.query(query, [cleanId]);
 
     if (result.rows.length === 0) {
-      return res.status(200).json(new ApiResponse(200, {
-        id: cleanId,
-        name: cleanId,
-        ro_name: 'Retail Outlet (Petrol Pump)',
-        omc_name: 'Fuel Station'
-      }, 'Fallback machine details'));
+      return res.status(404).json(new ApiResponse(404,null,"Machine not found"));
     }
 
-    res.status(200).json(new ApiResponse(200, result.rows[0], 'Machine details retrieved'));
+    const machine = result.rows[0];
+    if (
+      !machine.ro_id ||
+      !machine.omc_id ||
+      String(machine.ro_status || '').toLowerCase() === 'inactive' ||
+      String(machine.omc_status || '').toLowerCase() === 'inactive'
+    ) {
+      return res.status(404).json(new ApiResponse(404, null, 'Machine is not assigned to an active outlet'));
+    }
+
+    res.status(200).json(new ApiResponse(200, machine, 'Machine details retrieved'));
   } catch (error) {
     next(error);
   }
@@ -73,28 +80,67 @@ exports.submitFeedback = async (req, res, next) => {
       }
     }
 
-    const cleanMachineName = String(machineName || machineId || '').trim();
+    const cleanMachineName = String(machineId || machineName || '').trim();
+    let canonicalName = cleanMachineName;
     let resolvedMachineId = null;
     let resolvedRoId = null;
     let resolvedOmcId = null;
+    let resolvedRoName = null;
+    let resolvedRoLocation = null;
+    let resolvedOmcName = null;
+
+    let roInactive = false;
+    let omcInactive = false;
+
+    if (typeof comment === 'object' && comment !== null) {
+      return res.status(400).json(new ApiResponse(400, null, 'Invalid comment format'));
+    }
+    if (typeof userName === 'object' && userName !== null) {
+      return res.status(400).json(new ApiResponse(400, null, 'Invalid name format'));
+    }
+    if (userName !== undefined && userName !== null && String(userName).trim().length > 100) {
+      return res.status(400).json(new ApiResponse(400, null, 'Name must not exceed 100 characters'));
+    }
+    if (comment !== undefined && comment !== null && String(comment).length > 2000) {
+      return res.status(400).json(new ApiResponse(400, null, 'Comment must not exceed 2000 characters'));
+    }
 
     if (cleanMachineName) {
       const mRes = await db.query(`
-        SELECT m.id, m.name, m.ro_id, r.omc_id 
+        SELECT m.id, m.name, m.ro_id, r.omc_id, r.name AS ro_name, r.location AS ro_location, r.status AS ro_status, o.name AS omc_name, o.status AS omc_status
         FROM machines m
         LEFT JOIN ro r ON m.ro_id = r.id
+        LEFT JOIN omc o ON r.omc_id = o.id
         WHERE LOWER(m.name) = LOWER($1) OR CAST(m.id AS TEXT) = $1
         LIMIT 1
       `, [cleanMachineName]);
 
       if (mRes.rows.length > 0) {
+        canonicalName = mRes.rows[0].name;
         resolvedMachineId = mRes.rows[0].id;
         resolvedRoId = mRes.rows[0].ro_id;
         resolvedOmcId = mRes.rows[0].omc_id;
+        resolvedRoName = mRes.rows[0].ro_name;
+        resolvedRoLocation = mRes.rows[0].ro_location;
+        resolvedOmcName = mRes.rows[0].omc_name;
+        roInactive = String(mRes.rows[0].ro_status || '').toLowerCase() === 'inactive';
+        omcInactive = String(mRes.rows[0].omc_status || '').toLowerCase() === 'inactive';
       }
     }
 
-    const reasonsString = Array.isArray(reasons) ? reasons.join(', ') : (reasons || '');
+    if (!resolvedMachineId || !resolvedRoId || !resolvedOmcId || roInactive || omcInactive) {
+      return res.status(404).json(new ApiResponse(404, null, 'Machine is not assigned to an active outlet'));
+    }
+    const reasonsString = Array.isArray(reasons)
+      ? reasons.map(r => String(r ?? '').trim()).filter(Boolean).join(', ')
+      : (reasons !== undefined && reasons !== null ? String(reasons).trim() : '');
+    if (reasonsString.length > 500) {
+      return res.status(400).json(new ApiResponse(400, null, 'Selected reasons exceed allowed length'));
+    }
+    const safeUserName = userName !== undefined && userName !== null && String(userName).trim()
+      ? String(userName).trim()
+      : null;
+    const safeComment = comment !== undefined && comment !== null ? String(comment) : '';
 
     const insertQuery = `
       INSERT INTO feedbacks (
@@ -113,14 +159,14 @@ exports.submitFeedback = async (req, res, next) => {
 
     const result = await db.query(insertQuery, [
       resolvedMachineId,
-      cleanMachineName,
+      canonicalName,
       resolvedRoId,
       resolvedOmcId,
       numRating,
       reasonsString,
-      comment || '',
+      safeComment,
       cleanPhone || null,
-      userName || null
+      safeUserName
     ]);
 
     const createdFeedback = result.rows[0];
@@ -130,7 +176,11 @@ exports.submitFeedback = async (req, res, next) => {
     if (io) {
       const feedbackPayload = {
         ...createdFeedback,
-        machineName: cleanMachineName
+        machineName: canonicalName,
+        display_machine_name: canonicalName,
+        ro_name: resolvedRoName,
+        ro_location: resolvedRoLocation,
+        omc_name: resolvedOmcName
       };
       if (resolvedOmcId) io.to(`omc_${resolvedOmcId}`).emit('new_feedback', feedbackPayload);
       if (resolvedRoId) io.to(`ro_${resolvedRoId}`).emit('new_feedback', feedbackPayload);
@@ -165,16 +215,34 @@ exports.getFeedbacks = async (req, res, next) => {
       LEFT JOIN omc o ON COALESCE(f.omc_id, r.omc_id) = o.id
     `;
     const params = [];
+    const conditions = [];
 
-    if (role === 'RO Manager' && roId) {
-      query += ` WHERE COALESCE(f.ro_id, m.ro_id) = $1`;
+    if (['RO Manager', 'Operator'].includes(role)) {
+      if (!roId) return res.status(200).json(new ApiResponse(200, [], 'Feedbacks retrieved successfully'));
       params.push(roId);
-    } else if (role === 'OMC Admin' && omcId) {
-      query += ` WHERE COALESCE(f.omc_id, r.omc_id) = $1`;
+      conditions.push(`COALESCE(f.ro_id, m.ro_id) = $${params.length}`);
+    } else if (role === 'OMC Admin') {
+      if (!omcId) return res.status(200).json(new ApiResponse(200, [], 'Feedbacks retrieved successfully'));
       params.push(omcId);
+      conditions.push(`COALESCE(f.omc_id, r.omc_id) = $${params.length}`);
+    } else if (role !== 'Super Admin') {
+      return res.status(200).json(new ApiResponse(200, [], 'Feedbacks retrieved successfully'));
     }
 
-    query += ` ORDER BY f.created_at DESC LIMIT 200`;
+    if (req.query.beforeId !== undefined && req.query.beforeId !== '') {
+      const rawBefore = String(req.query.beforeId).trim();
+      const parsedBefore = Number(rawBefore);
+      if (!/^\d+$/.test(rawBefore) || !Number.isSafeInteger(parsedBefore) || parsedBefore < 1 || parsedBefore > 2147483647) {
+        return res.status(400).json(new ApiResponse(400, null, 'Invalid beforeId query parameter'));
+      }
+      params.push(parsedBefore);
+      conditions.push(`f.id < $${params.length}`);
+    }
+    if (conditions.length > 0) {
+      query += ` WHERE ${conditions.join(' AND ')}`;
+    }
+    params.push(Math.min(1000, Math.max(1, Number.parseInt(req.query.limit, 10) || 200)));
+    query += ' ORDER BY f.id DESC LIMIT $' + params.length;
 
     const result = await db.query(query, params);
     res.status(200).json(new ApiResponse(200, result.rows, 'Feedbacks retrieved successfully'));

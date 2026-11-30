@@ -2,7 +2,8 @@ const express = require('express');
 const { getROs, createRO, updateRO, deleteRO } = require('../controllers/roController');
 const { protect, authorize } = require('../middlewares/authMiddleware');
 const { validate } = require('../middlewares/validationMiddleware');
-const { roValidation } = require('../validators/roValidators');
+const { roValidation, roUpdateValidation } = require('../validators/roValidators');
+const { intIdParam } = require('../validators/paramValidators');
 
 const router = express.Router();
 
@@ -13,7 +14,7 @@ router.route('/')
   .post(authorize('Super Admin', 'OMC Admin'), roValidation, validate, createRO);
 
 router.route('/:id')
-  .put(authorize('Super Admin', 'OMC Admin', 'RO Manager'), roValidation, validate, updateRO)
-  .delete(authorize('Super Admin', 'OMC Admin'), deleteRO);
+  .put(authorize('Super Admin', 'OMC Admin', 'RO Manager'), intIdParam('id'), roUpdateValidation, validate, updateRO)
+  .delete(authorize('Super Admin', 'OMC Admin'), intIdParam('id'), validate, deleteRO);
 
 module.exports = router;

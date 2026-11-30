@@ -5,9 +5,10 @@
   "main": "index.js",
   "scripts": {
     "start": "node server.js",
-    "dev": "nodemon server.js",
+    "dev": "node --watch server.js",
     "init-db": "node init_db.js",
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "node --test test/unit.test.js",
+    "test:integration": "python test/stack.py"
   },
   "keywords": [],
   "author": "",
@@ -28,8 +29,5 @@
     "pg": "^8.23.1",
     "socket.io": "^4.8.4",
     "winston": "^3.19.0"
-  },
-  "devDependencies": {
-    "nodemon": "^3.1.14"
   }
 }

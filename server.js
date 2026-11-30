@@ -25,7 +25,7 @@ const { ensureManualsTable } = require('./controllers/manualController');
 const initMqtt = require('./services/mqttService');
 
 const app = express();
-const jwt = require('jsonwebtoken');
+const initDatabase = require('./init_db');
 const db = require('./config/db');
 
 // Enable trusting reverse proxy (Nginx) for express-rate-limit and client IP tracking
@@ -45,8 +45,15 @@ const ALLOWED_ORIGINS = [
   'http://127.0.0.1:5175',
   'http://127.0.0.1:5000',
 ];
-if (process.env.CLIENT_URL && !ALLOWED_ORIGINS.includes(process.env.CLIENT_URL)) {
-  ALLOWED_ORIGINS.push(process.env.CLIENT_URL);
+if (process.env.CLIENT_URL) {
+  process.env.CLIENT_URL.split(',')
+    .map(origin => origin.trim())
+    .filter(Boolean)
+    .forEach(origin => {
+      if (!ALLOWED_ORIGINS.includes(origin)) {
+        ALLOWED_ORIGINS.push(origin);
+      }
+    });
 }
 
 const corsOriginChecker = (origin, callback) => {
@@ -55,6 +62,7 @@ const corsOriginChecker = (origin, callback) => {
   if (ALLOWED_ORIGINS.includes(origin)) return callback(null, true);
   try {
     const url = new URL(origin);
+    if (process.env.NODE_ENV === 'production') return callback(new Error('Origin is not configured'));
     if (
       url.hostname === 'aaryainnovtech.com' || 
       url.hostname === '13.232.110.133' || 
@@ -84,110 +92,28 @@ const port = process.env.PORT || 5000;
 app.set('io', io);
 
 // ── Socket.IO JWT Authentication Middleware ───────────────────────
+const { authenticate } = require('./utils/session');
 io.use(async (socket, next) => {
   try {
-    const token = socket.handshake.auth?.token ||
-      (socket.handshake.headers?.authorization && socket.handshake.headers.authorization.split(' ')[1]);
-
-    if (!token) {
-      socket.user = null;
-      return next(); // Allow guest/public sockets with null user
-    }
-
-    const decoded = jwt.verify(token, process.env.JWT_SECRET);
-    const userResult = await db.query(
-      'SELECT id, username, role, omc_id, ro_id FROM users WHERE id = $1',
-      [decoded.id]
-    );
-
-    if (userResult.rows.length === 0) {
-      socket.user = null;
-      return next();
-    }
-
-    const user = userResult.rows[0];
-    socket.user = {
-      id: user.id,
-      username: user.username,
-      role: user.role,
-      omcId: user.omc_id,
-      roId: user.ro_id
-    };
+    socket.user = await authenticate(socket.handshake.auth?.token);
     next();
-  } catch (err) {
-    if (err.name === 'TokenExpiredError') {
-      socket.tokenExpired = true;
-    } else {
-      logger.warn(`Socket.IO authentication verification failed: ${err.message}`);
-    }
-    socket.user = null;
-    next();
+  } catch {
+    next(new Error('Session expired'));
   }
 });
 
-io.on('connection', (socket) => {
-  // If token expired during handshake, notify client to refresh
-  if (socket.tokenExpired) {
+io.on('connection', socket => {
+  const { id, role, omcId, roId, exp } = socket.user;
+  socket.join('user_' + id);
+  if (omcId) socket.join('access_omc_' + omcId);
+  if (role === 'Super Admin') socket.join('super_admin');
+  else if (role === 'OMC Admin') socket.join('omc_' + omcId);
+  else socket.join('ro_' + roId);
+  const expiry = setTimeout(() => {
     socket.emit('token_expired');
-  }
-
-  // Secure automatic room assignment based on verified database record
-  if (socket.user) {
-    const { role, omcId, roId } = socket.user;
-    if (role === 'Super Admin') {
-      socket.join('super_admin');
-    }
-    if (omcId) {
-      socket.join(`omc_${omcId}`);
-    }
-    if (roId) {
-      socket.join(`ro_${roId}`);
-    }
-  }
-
-  // Prevent client from spoofing tenant rooms; verify against authenticated socket.user
-  socket.on('join_tenant', async (clientAuth) => {
-    let currentUser = socket.user;
-    const token = clientAuth?.token || socket.handshake?.auth?.token;
-    if (!currentUser && token) {
-      try {
-        const decoded = jwt.verify(token, process.env.JWT_SECRET);
-        const userResult = await db.query(
-          'SELECT id, username, role, omc_id, ro_id FROM users WHERE id = $1',
-          [decoded.id]
-        );
-        if (userResult.rows.length > 0) {
-          const u = userResult.rows[0];
-          currentUser = {
-            id: u.id,
-            username: u.username,
-            role: u.role,
-            omcId: u.omc_id,
-            roId: u.ro_id
-          };
-          socket.user = currentUser;
-        }
-      } catch (err) {
-        if (err.name === 'TokenExpiredError') {
-          socket.emit('token_expired');
-        } else {
-          logger.warn(`join_tenant token verification failed: ${err.message}`);
-        }
-      }
-    }
-
-    if (!currentUser) {
-      return;
-    }
-    const { role, omcId, roId } = socket.user;
-    if (role === 'Super Admin') socket.join('super_admin');
-    if (omcId) socket.join(`omc_${omcId}`);
-    if (roId) socket.join(`ro_${roId}`);
-  });
-
-  socket.on('disconnect', () => {
-    // logger.info(Client disconnected);
-  });
+    socket.disconnect(true);
+  }, Math.max(0, exp * 1000 - Date.now()));
+  socket.once('disconnect', () => clearTimeout(expiry));
 });
 
 // Middleware
@@ -201,7 +127,7 @@ app.use(cookieParser());
 
 // Morgan Middleware for HTTP logging
 const morganMiddleware = morgan(
-  ':method :url :status :res[content-length] - :response-time ms',
+  (tokens, req, res) => [tokens.method(req,res), req.path, tokens.status(req,res), tokens['response-time'](req,res) + 'ms'].join(' '),
   {
     stream: {
       write: (message) => logger.http(message.trim()),
@@ -237,8 +163,15 @@ app.get('/', (req, res) => {
   res.status(200).json({ success: true, message: 'Petroleum IoT Backend API is running smoothly! 🚀' });
 });
 
-app.get('/api/health', (req, res) => {
-  res.status(200).json({ success: true, message: 'Backend is running smoothly! 🚀' });
+let mqttClient;
+app.get('/api/health', async (req, res) => {
+  try {
+    await db.query('SELECT id FROM machines LIMIT 1');
+    const ready = Boolean(mqttClient?.connected && mqttClient.subscriptionsReady);
+    res.status(ready ? 200 : 503).json({ success: ready, database: 'ready', mqtt: ready ? 'connected' : 'disconnected' });
+  } catch {
+    res.status(503).json({ success: false, database: 'unavailable' });
+  }
 });
 
 // Handle undefined routes (404)
@@ -252,43 +185,52 @@ app.use((req, res, next) => {
 app.use(errorHandler);
 
 // Start Server
-const runningServer = server.listen(port, () => {
-  logger.info(`Server is running on http://localhost:${port} 🚀`);
-  
-  // Initialize MQTT Client to listen for hardware data
-  initMqtt(io);
-  ensureManualsTable().catch((err) => logger.warn(`[Manual] Table init skipped: ${err.message}`));
+const runningServer = server;
+async function start() {
+  if (!process.env.JWT_SECRET || !process.env.JWT_REFRESH_SECRET || process.env.JWT_SECRET === process.env.JWT_REFRESH_SECRET) throw new Error("Configure distinct JWT secrets");
+  if (process.env.NODE_ENV === 'production' && [process.env.JWT_SECRET,process.env.JWT_REFRESH_SECRET].some(key => key.length < 32)) throw new Error('JWT signing secrets must be at least 32 characters');
+  await initDatabase();
+  await ensureManualsTable();
+  server.listen(port, process.env.HOST || '0.0.0.0', () => {
+    logger.info(`Server is running on http://localhost:${port} 🚀`);
 
-  // Automated Telemetry Retention Pruning (runs 1 min after startup, then every 24 hours)
-  const pruneTelemetry = async () => {
-    try {
-      const daysStr = String(process.env.TELEMETRY_RETENTION_DAYS || '').toLowerCase();
-      if (daysStr === 'unlimited' || daysStr === '0' || daysStr === 'never' || !daysStr) {
-        logger.info('[Retention] Telemetry retention set to unlimited. Records are permanently stored.');
-        return;
+    // Initialize MQTT Client to listen for hardware data
+    mqttClient = initMqtt(io);
+
+    // Automated Telemetry Retention Pruning (runs 1 min after startup, then every 24 hours)
+    const pruneTelemetry = async () => {
+      try {
+        const daysStr = String(process.env.TELEMETRY_RETENTION_DAYS || '').toLowerCase();
+        if (daysStr === 'unlimited' || daysStr === '0' || daysStr === 'never' || !daysStr) {
+          logger.info('[Retention] Telemetry retention set to unlimited. Records are permanently stored.');
+          return;
+        }
+        const days = parseInt(daysStr, 10);
+        if (!days || days <= 0) return;
+        const pruneRes = await db.query(
+          "DELETE FROM telemetry_history WHERE created_at < NOW() - (INTERVAL '1 day' * $1)",
+          [days]
+        );
+        if (pruneRes.rowCount > 0) {
+          logger.info(`[Retention] Pruned ${pruneRes.rowCount} telemetry records older than ${days} days.`);
+        }
+      } catch (e) {
+        logger.error(`[Retention] Failed to prune telemetry: ${e.message}`);
       }
-      const days = parseInt(daysStr, 10);
-      if (!days || days <= 0) return;
-      const pruneRes = await db.query(
-        "DELETE FROM telemetry_history WHERE created_at < NOW() - (INTERVAL '1 day' * $1)",
-        [days]
-      );
-      if (pruneRes.rowCount > 0) {
-        logger.info(`[Retention] Pruned ${pruneRes.rowCount} telemetry records older than ${days} days.`);
-      }
-    } catch (e) {
-      logger.error(`[Retention] Failed to prune telemetry: ${e.message}`);
-    }
-  };
-  setTimeout(pruneTelemetry, 60 * 1000);
-  setInterval(pruneTelemetry, 24 * 60 * 60 * 1000);
-});
+    };
+    setTimeout(pruneTelemetry, 60 * 1000);
+    setInterval(pruneTelemetry, 24 * 60 * 60 * 1000);
+  });
+}
+start().catch(async error => { logger.error(error.message); await db.pool.end(); process.exitCode = 1; });
 
 // ── Graceful Shutdown & Process Monitoring ────────────────────────
 
 
 const shutdown = async (signal) => {
   logger.info(`Received ${signal}. Gracefully shutting down...`);
+  mqttClient?.end(true);
+  io.disconnectSockets(true);
   runningServer.close(async () => {
     logger.info('HTTP server closed.');
     try {

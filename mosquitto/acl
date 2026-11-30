@@ -1,0 +1,11 @@
+user omc-service
+topic read petroleum
+topic read petroleum/#
+topic write petroleum/iot/commands/+
+
+# Use the registered machine serial as the MQTT username.
+pattern write petroleum/iot/telemetry/%u
+pattern write petroleum/iot/status/%u
+pattern write petroleum/iot/alerts/%u
+pattern write petroleum/iot/footfall/%u
+pattern read petroleum/iot/commands/%u
