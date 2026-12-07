@@ -34,8 +34,8 @@ const server = http.createServer(app);
 
 const ALLOWED_ORIGINS = [
   'https://aaryainnovtech.com',
-  'http://13.232.110.133',
-  'https://13.232.110.133',
+  'http://65.0.233.23',
+  'https://65.0.233.23',
   'http://localhost:5173',
   'http://localhost:5174',
   'http://localhost:5175',
@@ -65,7 +65,7 @@ const corsOriginChecker = (origin, callback) => {
     if (process.env.NODE_ENV === 'production') return callback(new Error('Origin is not configured'));
     if (
       url.hostname === 'aaryainnovtech.com' || 
-      url.hostname === '13.232.110.133' || 
+      url.hostname === '65.0.233.23' || 
       url.hostname.endsWith('.aaryainnovtech.com') ||
       url.hostname === 'localhost' ||
       url.hostname === '127.0.0.1' ||
