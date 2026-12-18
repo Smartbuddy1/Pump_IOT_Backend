@@ -229,6 +229,17 @@ exports.getFeedbacks = async (req, res, next) => {
       return res.status(200).json(new ApiResponse(200, [], 'Feedbacks retrieved successfully'));
     }
 
+    const term = String(req.query.search || '').trim();
+    if (term.length > 200) return res.status(400).json(new ApiResponse(400, null, 'Search is too long'));
+    if (term) {
+      params.push(term);
+      conditions.push(`strpos(lower(concat_ws(' ', COALESCE(m.name,f.machine_name), f.comment, f.reasons, to_char(f.created_at AT TIME ZONE 'Asia/Kolkata','YYYY-MM-DD'))), lower($${params.length}::text)) > 0`);
+    }
+    if (req.query.rating === 'Complaints') conditions.push('f.rating IN (1,2)');
+    else if(req.query.rating) {
+      if (!/^[1-5]$/.test(req.query.rating)) return res.status(400).json(new ApiResponse(400,null,'Invalid rating'));
+      params.push(Number(req.query.rating)); conditions.push('f.rating = $' + params.length);
+    }
     if (req.query.beforeId !== undefined && req.query.beforeId !== '') {
       const rawBefore = String(req.query.beforeId).trim();
       const parsedBefore = Number(rawBefore);

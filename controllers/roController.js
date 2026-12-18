@@ -15,7 +15,7 @@ exports.getROs = async (req, res, next) => {
     if (['RO Manager', 'Operator'].includes(role)) {
       if (!roId) return res.status(200).json(new ApiResponse(200, [], 'ROs retrieved successfully'));
       // RO Manager / Operator only sees their own RO
-      result = await db.query('SELECT id,name,omc_id,location,status,contact,created_at FROM ro WHERE id = $1', [roId]);
+      result = await db.query('SELECT id,name,omc_id,location,status,contact,created_at,report_logo FROM ro WHERE id = $1', [roId]);
     } else if (role === 'OMC Admin') {
       if (!omcId) return res.status(200).json(new ApiResponse(200, [], 'ROs retrieved successfully'));
       // OMC Admin sees all ROs under their OMC
@@ -325,5 +325,23 @@ exports.deleteRO = async (req, res, next) => {
 
     req.app.get('io')?.in('ro_' + id).disconnectSockets(true);
     res.status(200).json(new ApiResponse(200, null, 'RO and all associated machines and user accounts deleted successfully'));
+  } catch (error) { next(error); }
+};
+
+exports.setReportLogo = async (req, res, next) => {
+  try {
+    const logo = req.body.logo;
+    if (logo !== null && (typeof logo !== 'string' || logo.length > 90000 ||
+        !/^data:image\/jpeg;base64,\/9j\/[A-Za-z0-9+/]*={0,2}$/.test(logo))) {
+      return res.status(400).json(new ApiResponse(400, null, 'Select a smaller JPEG logo'));
+    }
+    const omc = req.user.role === 'OMC Admin';
+    if (omc && !req.user.omcId) return res.sendStatus(403);
+    const result = await db.query(
+      'UPDATE ro SET report_logo = $1 WHERE id = $2' + (omc ? ' AND omc_id = $3' : '') + ' RETURNING id',
+      omc ? [logo, req.params.id, req.user.omcId] : [logo, req.params.id]
+    );
+    if (!result.rowCount) return res.status(404).json(new ApiResponse(404, null, 'Outlet unavailable'));
+    res.json(new ApiResponse(200, result.rows[0], 'Outlet report logo updated'));
   } catch (error) { next(error); }
 };

@@ -32,6 +32,8 @@ const initDatabase = () => db.transaction(async (client) => {
       );
     `);
 
+    await client.query('ALTER TABLE ro ADD COLUMN IF NOT EXISTS report_logo TEXT');
+
     // 3. Users table
     await client.query(`
       CREATE TABLE IF NOT EXISTS users (

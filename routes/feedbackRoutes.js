@@ -35,6 +35,6 @@ router.post('/public', feedbackLimiter, submitFeedback);
 router.get('/machine/:machineId', qrLookupLimiter, getPublicMachineDetails);
 
 // Protected routes for dashboard viewing
-router.get('/', protect, scalarQueryGuard(['beforeId', 'limit', 'machineId']), validate, getFeedbacks);
+router.get('/', protect, scalarQueryGuard(['beforeId', 'limit', 'machineId', 'search', 'rating']), validate, getFeedbacks);
 
 module.exports = router;
