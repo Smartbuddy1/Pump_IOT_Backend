@@ -229,6 +229,13 @@ exports.getFeedbacks = async (req, res, next) => {
       return res.status(200).json(new ApiResponse(200, [], 'Feedbacks retrieved successfully'));
     }
 
+    const machineId = String(req.query.machineId || '').trim();
+    if (machineId && machineId.toLowerCase() !== 'all') {
+      params.push(machineId);
+      const ref = '$' + params.length;
+      conditions.push(`(LOWER(COALESCE(m.name, f.machine_name)) = LOWER(${ref}::text) OR f.machine_id::text = ${ref})`);
+    }
+
     const term = String(req.query.search || '').trim();
     if (term.length > 200) return res.status(400).json(new ApiResponse(400, null, 'Search is too long'));
     if (term) {

@@ -13,6 +13,8 @@ const MQTT_COMMANDS_TOPIC = process.env.MQTT_COMMANDS_TOPIC || 'petroleum/iot/co
 const mqttOptions = {
   clientId: process.env.MQTT_CLIENT_ID || `backend_iot_${Math.random().toString(16).substring(2, 8)}`,
   clean: true,
+  // Our connect handler checks the broker's grants on every connection.
+  resubscribe: false,
   connectTimeout: 30000,
   reconnectPeriod: 5000,
   keepalive: 60,
@@ -25,7 +27,7 @@ if (process.env.MQTT_USERNAME) {
 
 let mqttClient = null;
 const { tenantRooms } = require('../utils/tenantEvents');
-const { measurement, waterReading } = require('../utils/readings');
+const { measurement, waterReading, parseTelemetryCsv } = require('../utils/readings');
 
 async function findMachine(name) {
   const result = await pool.query(
@@ -283,109 +285,11 @@ const initMqtt = (io) => {
           rawH2s = parsedJson.h2s ?? parsedJson.live_h2s;
           rawSmoke = parsedJson.smoke ?? parsedJson.smoke_level ?? parsedJson.live_smoke ?? parsedJson.mq2;
 
-          const jWater = parsedJson.water ?? parsedJson.water_level ?? parsedJson.live_water;
-          if (jWater === 0 || jWater === '0' || String(jWater).toLowerCase() === 'low') {
-            rawWater = 'Low';
-          } else if (jWater === 1 || jWater === '1' || String(jWater).toLowerCase() === 'normal') {
-            rawWater = 'Normal';
-          } else {
-            rawWater = jWater;
-          }
+          rawWater = parsedJson.water ?? parsedJson.water_level ?? parsedJson.live_water;
         } else {
-          // If parts[1] is LIVE_DATA, data starts at index 2. If parts[0] is LIVE_DATA, data starts at index 1.
-          const offset = (secondPartUpper === 'LIVE_DATA') ? 2 : 1;
-          const dataParts = parts.slice(offset).map(p => p.trim());
-
-          // Check if water level is added at the end per Rahul Sir's specification:
-          // "Water level will be added as 1 or 0 in existing string at the end"
-          // "1 is normal"
-          // "0 is low level"
-          const lastDataPart = String(dataParts[dataParts.length - 1] || '').trim();
-          const isWaterVal = (v) => {
-            const s = String(v || '').trim().toLowerCase();
-            return s === '0' || s === '1' || s === 'normal' || s === 'low' || s === 'empty';
-          };
-          const hasExplicitWaterMarker = (v) => {
-            const s = String(v || '').trim().toLowerCase();
-            return s.includes('%') || s === 'normal' || s === 'low' || s === 'empty';
-          };
-          const isWaterAtEnd = (dataParts.length >= 6) && isWaterVal(lastDataPart);
-
-          if (dataParts.length >= 7) {
-            // Supports both:
-            // Format A: temp,hum,voc,nh3,h2s,smoke,water_level
-            // Format B: temp,hum,voc,nh3,h2s,water_level,smoke
-            rawTemp = dataParts[0];
-            rawHum = dataParts[1];
-            rawOdour = dataParts[2];
-            rawNh3 = dataParts[3];
-            rawH2s = dataParts[4];
-            if (hasExplicitWaterMarker(dataParts[1])) {
-              rawWater = dataParts[1];
-              rawHum = dataParts[2];
-              rawOdour = dataParts[3];
-              rawNh3 = dataParts[4];
-              rawH2s = dataParts[5];
-              rawSmoke = dataParts[6];
-            } else if (isWaterVal(dataParts[6])) {
-              rawSmoke = dataParts[5];
-              rawWater = (lastDataPart === '1' || lastDataPart.toLowerCase() === 'normal') ? 'Normal' : 'Low';
-            } else if (isWaterVal(dataParts[5])) {
-              rawWater = (String(dataParts[5]).trim() === '1' || String(dataParts[5]).toLowerCase() === 'normal') ? 'Normal' : 'Low';
-              rawSmoke = dataParts[6];
-            } else {
-              rawWater = dataParts[1];
-              rawHum = dataParts[2];
-              rawOdour = dataParts[3];
-              rawNh3 = dataParts[4];
-              rawH2s = dataParts[5];
-              rawSmoke = dataParts[6];
-            }
-          } else if (dataParts.length === 6 && isWaterAtEnd && !hasExplicitWaterMarker(dataParts[1])) {
-            // New Hardware format: MachineID,LIVE_DATA,temp,hum,voc,nh3,h2s,water_level
-            rawTemp = dataParts[0];
-            rawHum = dataParts[1];
-            rawOdour = dataParts[2];
-            rawNh3 = dataParts[3];
-            rawH2s = dataParts[4];
-            rawWater = (lastDataPart === '1' || lastDataPart.toLowerCase() === 'normal') ? 'Normal' : 'Low';
-            rawSmoke = null;
-          } else if (dataParts.length === 5) {
-            // Hardware format from petroleum topic without water: MachineID,LIVE_DATA,temp,hum,voc,nh3,h2s
-            rawTemp = dataParts[0];
-            rawHum = dataParts[1];
-            rawOdour = dataParts[2];
-            rawNh3 = dataParts[3];
-            rawH2s = dataParts[4];
-            rawWater = null;
-            rawSmoke = null;
-          } else if (dataParts.length === 6) {
-            // Legacy / Simulator format with water at index 1: MachineID,LIVE_DATA,temp,water,hum,odour,nh3,h2s
-            rawTemp = dataParts[0];
-            rawWater = dataParts[1];
-            rawHum = dataParts[2];
-            rawOdour = dataParts[3];
-            rawNh3 = dataParts[4];
-            rawH2s = dataParts[5];
-            rawSmoke = null;
-          } else if (dataParts.length === 4) {
-            // E.g.: SBP2T101,LIVE_DATA,27,80,45,15
-            rawTemp = dataParts[0];
-            rawWater = dataParts[1];
-            rawHum = dataParts[2];
-            rawOdour = dataParts[3];
-            rawNh3 = null;
-            rawH2s = null;
-            rawSmoke = null;
-          } else {
-            rawTemp = dataParts[0] ?? null;
-            rawHum = dataParts[1] ?? null;
-            rawOdour = dataParts[2] ?? null;
-            rawWater = null;
-            rawNh3 = null;
-            rawH2s = null;
-            rawSmoke = null;
-          }
+          const offset = secondPartUpper === 'LIVE_DATA' ? 2 : 1;
+          ({ rawTemp, rawWater, rawHum, rawOdour, rawNh3, rawH2s, rawSmoke } =
+            parseTelemetryCsv(parts.slice(offset).map(p => p.trim())));
         }
 
         const tempVal = measurement(rawTemp, -40, 100);
@@ -518,17 +422,19 @@ const initMqtt = (io) => {
           }
         }
 
-        await pool.query(
+        const saved = await pool.query(
           `INSERT INTO telemetry_history (machine_name,temperature,water,humidity,odour,nh3,h2s,smoke)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id`,
           [canonicalId,tempVal,waterNumeric,humVal,odourVal,nh3Val,h2sVal,smokeVal]);
 
         // Real-time WebSocket broadcast strictly routed to tenant rooms
         const telemetryBroadcast = {
+          id: saved.rows[0].id,
           machineId: canonicalId,
           rawMachineId: machineIdStr,
           temperature: temp,
           water: waterStatus,
+          waterPercent: waterNumeric,
           waterLevel: waterStatus === null ? null : Number(waterStatus === 'Normal'),
           humidity: humidity,
           odour: odour,

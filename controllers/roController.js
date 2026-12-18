@@ -11,18 +11,19 @@ exports.getROs = async (req, res, next) => {
     const role = req.user?.role;
     const omcId = req.user?.omcId;
     const roId = req.user?.roId;
+    const selectOutlets = 'SELECT id,name,omc_id,location,status,contact,created_at,report_logo FROM ro';
     let result;
     if (['RO Manager', 'Operator'].includes(role)) {
       if (!roId) return res.status(200).json(new ApiResponse(200, [], 'ROs retrieved successfully'));
       // RO Manager / Operator only sees their own RO
-      result = await db.query('SELECT id,name,omc_id,location,status,contact,created_at,report_logo FROM ro WHERE id = $1', [roId]);
+      result = await db.query(`${selectOutlets} WHERE id = $1`, [roId]);
     } else if (role === 'OMC Admin') {
       if (!omcId) return res.status(200).json(new ApiResponse(200, [], 'ROs retrieved successfully'));
       // OMC Admin sees all ROs under their OMC
-      result = await db.query('SELECT id,name,omc_id,location,status,contact,created_at FROM ro WHERE omc_id = $1 ORDER BY LOWER(name) ASC', [omcId]);
+      result = await db.query(`${selectOutlets} WHERE omc_id = $1 ORDER BY LOWER(name) ASC`, [omcId]);
     } else if (role === 'Super Admin') {
       // Super Admin sees all
-      result = await db.query('SELECT id,name,omc_id,location,status,contact,created_at FROM ro ORDER BY LOWER(name) ASC');
+      result = await db.query(`${selectOutlets} ORDER BY LOWER(name) ASC`);
     } else {
       return res.status(200).json(new ApiResponse(200, [], 'ROs retrieved successfully'));
     }

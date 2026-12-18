@@ -65,10 +65,10 @@ function addJoinedTenantScope(req, params, roExpr = 'm.ro_id', omcExpr = 'r.omc_
   return ' AND 1=0';
 }
 
-// Historical days (< today IST) always remain visible even if a machine is Inactive today;
-// today's (= today IST) telemetry/usage is hidden whenever the machine, parent RO, or parent OMC is Inactive.
-const ACTIVE_OR_PAST_DAY = (alias) =>
-  `(DATE(${alias}.created_at + INTERVAL '5 hours 30 minutes') < (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata')::DATE OR (LOWER(COALESCE(m.status, 'Inactive')) NOT IN ('inactive', 'offline') AND LOWER(COALESCE(r.status, 'Active')) != 'inactive' AND LOWER(COALESCE(o.status, 'Active')) != 'inactive'))`;
+// Losing connectivity must not hide events already recorded today.
+// The existing RO and OMC activity restrictions still apply to today's data.
+const ACTIVE_OUTLET_OR_PAST_DAY = (alias) =>
+  `(DATE(${alias}.created_at + INTERVAL '5 hours 30 minutes') < (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata')::DATE OR (m.id IS NOT NULL AND LOWER(COALESCE(r.status, 'Active')) != 'inactive' AND LOWER(COALESCE(o.status, 'Active')) != 'inactive'))`;
 
 function parseDateParam(val, fieldName) {
   if (val === undefined || val === null || val === '') return null;
@@ -185,7 +185,7 @@ exports.getTelemetryHistory = async (req, res, next) => {
         LEFT JOIN ro r ON m.ro_id = r.id
         LEFT JOIN omc o ON r.omc_id = o.id
         WHERE ${thWhere}
-          AND ${ACTIVE_OR_PAST_DAY('th')}
+          AND ${ACTIVE_OUTLET_OR_PAST_DAY('th')}
         GROUP BY DATE(th.created_at + INTERVAL '5 hours 30 minutes')
       ),
       d_fh AS (
@@ -199,7 +199,7 @@ exports.getTelemetryHistory = async (req, res, next) => {
         LEFT JOIN ro r ON m.ro_id = r.id
         LEFT JOIN omc o ON r.omc_id = o.id
         WHERE ${fhWhere}
-          AND ${ACTIVE_OR_PAST_DAY('fh')}
+          AND ${ACTIVE_OUTLET_OR_PAST_DAY('fh')}
         GROUP BY DATE(fh.created_at + INTERVAL '5 hours 30 minutes')
       )
       SELECT 
@@ -236,7 +236,7 @@ exports.getDashboardStats = async (req, res, next) => {
     const fbParams = [];
     const fbFilter = addJoinedTenantScope(req, fbParams, 'COALESCE(f.ro_id, m.ro_id)', 'COALESCE(f.omc_id, r.omc_id)');
 
-    // 1. Fetch today's footfall strictly from active machines in footfall_history (PERSON_IN events only)
+    // 1. Fetch today's recorded footfall in footfall_history (PERSON_IN events only)
     const ffTodayRes = await pool.query(`
       SELECT COUNT(*) as today_users 
       FROM footfall_history th
@@ -247,7 +247,7 @@ exports.getDashboardStats = async (req, res, next) => {
       LEFT JOIN omc o ON r.omc_id = o.id
       WHERE (th.created_at + INTERVAL '5 hours 30 minutes') >= (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata')::DATE 
         AND (th.created_at + INTERVAL '5 hours 30 minutes') < (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata')::DATE + INTERVAL '1 day' 
-        AND LOWER(COALESCE(m.status, 'Inactive')) NOT IN ('inactive', 'offline')
+        AND m.id IS NOT NULL
         AND LOWER(COALESCE(r.status, 'Active')) != 'inactive'
         AND LOWER(COALESCE(o.status, 'Active')) != 'inactive'
         ${machineFilter}
@@ -266,12 +266,12 @@ exports.getDashboardStats = async (req, res, next) => {
     `, fbParams);
     const todayFeedbacks = parseInt(fbTodayRes.rows[0]?.today_feedbacks || 0, 10);
 
-    // 3. Fetch daily footfall (last 7 days), hiding today's footfall for currently Inactive machines
+    // 3. Fetch daily footfall (last 7 days)
     const ffHistRes = await pool.query(`
       SELECT 
         TO_CHAR(d.day, 'Mon DD') as day,
         TO_CHAR(d.day, 'Mon DD (Dy)') as full_day,
-        COALESCE(COUNT(CASE WHEN ${ACTIVE_OR_PAST_DAY('th')} AND (TRUE ${machineFilter}) THEN th.id END), 0) as users
+        COALESCE(COUNT(CASE WHEN ${ACTIVE_OUTLET_OR_PAST_DAY('th')} AND (TRUE ${machineFilter}) THEN th.id END), 0) as users
       FROM generate_series((CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata')::DATE - INTERVAL '6 days', (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata')::DATE, '1 day'::interval) d(day)
       LEFT JOIN footfall_history th ON (th.created_at + INTERVAL '5 hours 30 minutes') >= d.day 
         AND (th.created_at + INTERVAL '5 hours 30 minutes') < d.day + INTERVAL '1 day' 
@@ -334,7 +334,7 @@ exports.getLiveReadings = async (req, res, next) => {
       LEFT JOIN ro r ON m.ro_id = r.id
       LEFT JOIN omc o ON r.omc_id = o.id
       WHERE 1=1
-        AND ${ACTIVE_OR_PAST_DAY('th')}
+        AND ${ACTIVE_OUTLET_OR_PAST_DAY('th')}
     `;
     const params = [];
 
@@ -426,7 +426,7 @@ exports.getDailySensorReports = async (req, res, next) => {
       LEFT JOIN ro r ON m.ro_id = r.id
       LEFT JOIN omc o ON r.omc_id = o.id
       WHERE 1=1
-        AND ${ACTIVE_OR_PAST_DAY('th')}
+        AND ${ACTIVE_OUTLET_OR_PAST_DAY('th')}
     `;
     const params = [];
 
@@ -488,7 +488,7 @@ exports.getFootfallReports = async (req, res, next) => {
       LEFT JOIN ro r ON m.ro_id = r.id
       LEFT JOIN omc o ON r.omc_id = o.id
       WHERE 1=1
-        AND ${ACTIVE_OR_PAST_DAY('fh')}
+        AND ${ACTIVE_OUTLET_OR_PAST_DAY('fh')}
     `;
     const params = [];
 
@@ -542,7 +542,7 @@ exports.getFootfallReadings = async (req, res, next) => {
       LEFT JOIN ro r ON m.ro_id = r.id
       LEFT JOIN omc o ON r.omc_id = o.id
       WHERE 1=1
-        AND ${ACTIVE_OR_PAST_DAY('fh')}
+        AND ${ACTIVE_OUTLET_OR_PAST_DAY('fh')}
     `;
     const params = [];
 

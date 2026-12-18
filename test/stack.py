@@ -80,6 +80,7 @@ def run_test(tmp, stack):
                     process.kill()
                     process.wait()
         stack.callback(stop)
+        return process
 
     pwfile = tmp / "init-password"
     pwfile.write_text(password)
@@ -96,7 +97,8 @@ def run_test(tmp, stack):
     conf = tmp / "broker.conf"
     conf.write_text(f"listener {broker} 127.0.0.1\nallow_anonymous false\npassword_file {passwords.as_posix()}\n"
                     f"acl_file {(ROOT / 'mosquitto/acl').as_posix()}\n")
-    start([binary("mosquitto", broker_bin), "-c", conf], tmp)
+    broker_args = [binary("mosquitto", broker_bin), "-c", conf]
+    broker_process = start(broker_args, tmp)
     start([binary("node"), "server.js"], app)
 
     def request(path, body=None, token=None, method=None, status=200, cookie=None):
@@ -141,11 +143,14 @@ def run_test(tmp, stack):
                                          temp_limit_danger="30"),token=manager,status=201)
     call("/feedback/public", body={"machineId":serial,"rating":5},status=201)
     assert len(call("/feedback", token=manager)) == 1
+    assert call("/feedback?machineId=OTHER_SERIAL", token=manager) == []
+    assert len(call("/feedback?machineId=" + serial.lower() + "&rating=5", token=manager)) == 1
+    assert len(call("/feedback?machineId=" + str(machine["id"]), token=manager)) == 1
     call("/feedback/machine/UNKNOWN",status=404)
 
-    def publish(message):
+    def publish(message, topic="telemetry"):
         command([binary("mosquitto_pub",broker_bin), "-h","127.0.0.1","-p",str(broker),
-                 "-u",serial,"-P",password,"-t","petroleum/iot/telemetry/"+serial,"-m",message])
+                 "-u",serial,"-P",password,"-t",f"petroleum/iot/{topic}/{serial}","-m",message])
     publish(serial+",PERSON_IN")
     publish(json.dumps({"machine_id":serial,"temperature":31}))
     wait_for(lambda: len(call("/analytics/readings",token=manager)) == 1, "Telemetry missing")
@@ -168,11 +173,31 @@ def run_test(tmp, stack):
                                     contact="9000000005",contact_password=password),token=admin,status=201)
     other_manager = call("/auth/login",body=dict(username="9000000005",password=password))["token"]
     assert call("/machines",token=other_manager) == []
+    assert call("/feedback?machineId=" + serial, token=other_manager) == []
     assert call("/analytics/dashboard-stats",token=other_manager)["todayUsers"] == 0
     assert call("/alerts",token=other_manager) == []
     own_admin = call("/auth/login",body=dict(username="9000000002",password=password))["token"]
     call("/machines/"+str(machine["id"]),method="PUT",token=own_admin,status=403,
          body=dict(name=serial,ro_id=other_ro["id"],status="Active"))
+    publish("OFFLINE", "status")
+    wait_for(lambda: call("/machines", token=manager)[0]["status"] == "Inactive", "Missing offline event")
+    assert call("/analytics/dashboard-stats", token=manager)["todayUsers"] == 1
+    for endpoint in ("readings", "footfall-readings", "footfall-reports", "sensor-reports"):
+        assert len(call("/analytics/" + endpoint, token=manager)) == 1, endpoint
+
+    broker_process.terminate()
+    broker_process.wait(timeout=5)
+    wait_for(lambda: not ready(), "Health did not detect the lost MQTT connection")
+    assert request("/api/health", status=503)[0]["mqtt"] == "disconnected"
+    start(broker_args, tmp)
+    wait_for(ready, "MQTT subscription did not recover")
+    publish(serial + ",LIVE_DATA,26,55%,17,2,3,0")
+    wait_for(lambda: len(call("/analytics/readings", token=manager)) == 2, "No telemetry after reconnect")
+    row = call("/analytics/readings", token=manager)[0]
+    assert [float(row[key]) for key in ("temp","humidity","vocGas","nh3","h2s","water")] == [26,55,17,2,3,10]
+    assert call("/machines", token=manager)[0]["status"] == "Active"
+    print("Passed feedback filtering, offline history, MQTT reconnect and CSV telemetry.")
+
     if os.getenv("OMC_BROWSER_TEST") == "1":
         frontend = ROOT.parent / "Pump_IOT_Frontend"
         browser_env = dict(env, OMC_TEST_API=f"http://127.0.0.1:{api}", OMC_TEST_PASSWORD=password,
