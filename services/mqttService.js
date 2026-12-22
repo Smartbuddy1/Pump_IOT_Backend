@@ -1,6 +1,8 @@
 const mqtt = require('mqtt');
 const pool = require('../config/db');
 const logger = require('../utils/logger');
+const { syncSmoke } = require('./smokeAlerts');
+const { notifyOutlet } = require('./outletPush');
 
 // Mosquitto Broker Configuration via Environment Variables
 const MQTT_BROKER = process.env.MQTT_BROKER || 'mqtt://localhost:1883';
@@ -58,6 +60,7 @@ async function ensureOpenAlert(io, rooms, machineId, canonicalId, matchPattern, 
       timestamp: new Date().toISOString()
     });
   }
+  notifyOutlet(machineId, severity);
   logger.info(`[MQTT Alert] ${canonicalId}: ${alertMessage} (${severity})`);
 }
 
@@ -300,9 +303,6 @@ const initMqtt = (io) => {
         const smokeDangerLimit = (machineInfo.smoke_limit_danger !== undefined && machineInfo.smoke_limit_danger !== null && String(machineInfo.smoke_limit_danger).trim() !== '' && Number.isFinite(Number(machineInfo.smoke_limit_danger)))
           ? Number(machineInfo.smoke_limit_danger)
           : 300;
-        const smokeLowLimit = (machineInfo.smoke_limit_low !== undefined && machineInfo.smoke_limit_low !== null && String(machineInfo.smoke_limit_low).trim() !== '' && Number.isFinite(Number(machineInfo.smoke_limit_low)))
-          ? Number(machineInfo.smoke_limit_low)
-          : 100;
         const smokeVal = /^(detected|high|smoke|danger|true)$/i.test(String(rawSmoke))
           ? smokeDangerLimit : measurement(rawSmoke, 0, 100000);
         const { status: waterStatus, numeric: waterNumeric } = waterReading(rawWater);
@@ -406,17 +406,7 @@ const initMqtt = (io) => {
               }
             }
 
-            // 7. Smoke Sensor Alert Lifecycle (Danger >= smokeDangerLimit, Warning >= smokeLowLimit, Resolve < smokeLowLimit)
-            if (smokeVal !== null) {
-              if (smokeVal >= smokeDangerLimit) {
-                await resolveAlertByPattern(io, rooms, targetMachineId, canonicalId, '%Elevated Smoke%', 'Smoke warning escalated to Danger');
-                await ensureOpenAlert(io, rooms, targetMachineId, canonicalId, '%Dangerous Smoke%', 'Danger', `Dangerous Smoke detected (${smokeVal} PPM >= ${smokeDangerLimit} PPM limit)`);
-              } else if (smokeVal >= smokeLowLimit) {
-                await ensureOpenAlert(io, rooms, targetMachineId, canonicalId, '%Elevated Smoke%', 'Low', `Elevated Smoke alert (${smokeVal} PPM >= ${smokeLowLimit} PPM limit)`);
-              } else {
-                await resolveAlertByPattern(io, rooms, targetMachineId, canonicalId, '%Smoke%', 'Smoke cleared');
-              }
-            }
+            if (smokeVal !== null) await syncSmoke(targetMachineId, io);
           } catch (wAlertErr) {
             logger.error(`[Alert Lifecycle Error]: ${wAlertErr.message}`);
           }
@@ -530,6 +520,7 @@ const initMqtt = (io) => {
             [mId, severity, alertMsg]
           );
 
+          if (!/^Customer (Cleanliness )?Complaint/.test(alertMsg)) notifyOutlet(mId, severity);
           const alertPayload = {
             machineId: canonicalId,
             alertMessage: alertMsg,

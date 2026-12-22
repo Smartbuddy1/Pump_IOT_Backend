@@ -1,5 +1,32 @@
 const db = require('../config/db');
 const ApiResponse = require('../utils/apiResponse');
+const push = require('../services/outletPush');
+const { tenantRooms } = require('../utils/tenantEvents');
+
+exports.setDevice = async (req, res, next) => {
+  try {
+    const { id, roId, sid } = req.user;
+    if (!roId || !sid) return res.status(403).json(new ApiResponse(403, null, 'Outlet session required'));
+    const { fid, urgentOnly } = req.body || {};
+    if (fid === null) {
+      await db.query('DELETE FROM outlet_push_devices WHERE user_id=$1 AND session_id=$2', [id, sid]);
+    } else {
+      if (!push.enabled()) return res.status(503).json(new ApiResponse(503, null, 'Push is not configured'));
+      if (typeof fid !== 'string' || !/^[a-zA-Z0-9_-]{22}$/.test(fid) || typeof urgentOnly !== 'boolean') {
+        return res.status(400).json(new ApiResponse(400, null, 'Invalid notification settings'));
+      }
+      await db.transaction(async client => {
+        await client.query('DELETE FROM outlet_push_devices WHERE fid=$1 AND user_id<>$2', [fid, id]);
+        await client.query(
+          `INSERT INTO outlet_push_devices(user_id,ro_id,session_id,fid,urgent_only) VALUES ($1,$2,$3,$4,$5)
+           ON CONFLICT(user_id) DO UPDATE SET ro_id=excluded.ro_id,session_id=excluded.session_id,
+             fid=excluded.fid,urgent_only=excluded.urgent_only`,
+          [id, roId, sid, fid, urgentOnly]);
+      });
+    }
+    res.status(200).json(new ApiResponse(200, null, 'Device preferences saved'));
+  } catch (error) { next(error); }
+};
 
 // @desc    Get all alerts
 // @route   GET /api/v1/alerts
@@ -14,7 +41,7 @@ exports.getAlerts = async (req, res, next) => {
       if (!roId) return res.status(200).json(new ApiResponse(200, [], 'Alerts retrieved successfully'));
       result = await db.query(
         `SELECT 
-          a.*,
+          a.*, a.timestamp AT TIME ZONE 'UTC' AS timestamp,
           m.name AS machine_name,
           m.name AS "machineName",
           r.name AS ro_name,
@@ -32,7 +59,7 @@ exports.getAlerts = async (req, res, next) => {
       if (!omcId) return res.status(200).json(new ApiResponse(200, [], 'Alerts retrieved successfully'));
       result = await db.query(
         `SELECT 
-          a.*,
+          a.*, a.timestamp AT TIME ZONE 'UTC' AS timestamp,
           m.name AS machine_name,
           m.name AS "machineName",
           r.name AS ro_name,
@@ -49,7 +76,7 @@ exports.getAlerts = async (req, res, next) => {
     } else if (role === 'Super Admin') {
       result = await db.query(
         `SELECT 
-          a.*,
+          a.*, a.timestamp AT TIME ZONE 'UTC' AS timestamp,
           m.name AS machine_name,
           m.name AS "machineName",
           r.name AS ro_name,
@@ -75,14 +102,22 @@ exports.createAlert = async (req, res, next) => {
   try {
     const { machine_id, severity, message } = req.body;
     const result = await db.query(
-      `INSERT INTO alerts (machine_id,severity,message)
-       SELECT m.id,$2,$3 FROM machines m JOIN ro r ON r.id=m.ro_id
-       WHERE m.id=$1 AND ($4='Super Admin' OR ($4='OMC Admin' AND r.omc_id=$5)
-         OR ($4 IN ('RO Manager','Operator') AND m.ro_id=$6)) RETURNING *`,
+      `WITH target AS (
+         SELECT m.id,m.ro_id,r.omc_id FROM machines m JOIN ro r ON r.id=m.ro_id
+         WHERE m.id=$1 AND ($4='Super Admin' OR ($4='OMC Admin' AND r.omc_id=$5)
+           OR ($4 IN ('RO Manager','Operator') AND m.ro_id=$6))
+       ), created AS (
+         INSERT INTO alerts (machine_id,severity,message) SELECT id,$2,$3 FROM target RETURNING *
+       ) SELECT created.*,target.ro_id,target.omc_id FROM created JOIN target ON created.machine_id=target.id`,
       [machine_id, severity, message, req.user.role, req.user.omcId, req.user.roId]
     );
     if (!result.rowCount) return res.status(404).json(new ApiResponse(404,null,'Machine not found'));
-    res.status(201).json(new ApiResponse(201, result.rows[0], 'Alert created successfully'));
+    const { ro_id, omc_id, ...created } = result.rows[0];
+    if (!/^Customer (Cleanliness )?Complaint/.test(message)) {
+      push.notifyOutlet(machine_id, severity);
+      req.app.get('io')?.to(tenantRooms(ro_id, omc_id)).emit('alerts_changed');
+    }
+    res.status(201).json(new ApiResponse(201, created, 'Alert created successfully'));
   } catch (error) { next(error); }
 };
 
@@ -142,6 +177,7 @@ exports.updateAlert = async (req, res, next) => {
       [status, numericId]
     );
     if (result.rows.length === 0) return res.status(404).json(new ApiResponse(404, null, 'Alert not found'));
+    req.app.get('io')?.to(tenantRooms(alert.ro_id, alert.omc_id)).emit('alerts_changed');
     res.status(200).json(new ApiResponse(200, result.rows[0], 'Alert updated successfully'));
   } catch (error) { next(error); }
 };

@@ -56,7 +56,10 @@ def run_test(tmp, stack):
         shutil.copy2(ROOT / file, app / file)
     password = secrets.token_urlsafe(24)
     serial = "TESTOMC001"
+    pushes = tmp / "pushes.jsonl"
+    pushes.touch()
     env = dict(os.environ, NODE_PATH=str(ROOT / "node_modules"), NODE_ENV="test",
+               FCM_ENABLED="true", TEST_PUSH_FILE=str(pushes), GOOGLE_CLOUD_PROJECT="demo-omc",
                HOST="127.0.0.1", PORT=str(api), DB_HOST="127.0.0.1", DB_PORT=str(pg),
                DB_NAME="postgres", DB_USER="omc_test", DB_PASSWORD=password, DATABASE_URL="",
                PGPASSWORD=password, DB_SSL="false", JWT_SECRET=secrets.token_hex(32),
@@ -99,7 +102,7 @@ def run_test(tmp, stack):
                     f"acl_file {(ROOT / 'mosquitto/acl').as_posix()}\n")
     broker_args = [binary("mosquitto", broker_bin), "-c", conf]
     broker_process = start(broker_args, tmp)
-    start([binary("node"), "server.js"], app)
+    start([binary("node"), "--require", ROOT / "test/capturePush.cjs", "server.js"], app)
 
     def request(path, body=None, token=None, method=None, status=200, cookie=None):
         headers = {"Content-Type": "application/json"}
@@ -209,6 +212,37 @@ def run_test(tmp, stack):
         browser.check_returncode()
         login, cookie = request("/api/v1/auth/login", {"username":"9000000003","password":password})
         manager = login["data"]["token"]
+    # Work through both smoke boundaries, including repeat readings and a
+    # downgrade. A single machine must never show two current smoke levels.
+    from datetime import datetime
+    def captured():
+        return [json.loads(line) for line in pushes.read_text().splitlines()]
+
+    device = {"fid": "f" + "A" * 21, "urgentOnly": True}
+    call("/alerts/device", body=device, token=operator, status=403)
+    call("/alerts/device", body=dict(device, fid="invalid"), token=manager, status=400)
+    call("/alerts/device", body=device, token=manager)
+    call("/alerts/device", body=dict(device, fid="f" + "B" * 21), token=other_manager)
+    for smoke, expected in [(150, ["Low"]), (355, ["Danger"]), (355, ["Danger"]),
+                            (150, ["Low"]), (0, [])]:
+        previous = call("/analytics/readings", token=manager)[0]["id"]
+        publish(json.dumps({"machine_id": serial, "smoke": smoke}))
+        wait_for(lambda: call("/analytics/readings", token=manager)[0]["id"] != previous,
+                 "Smoke sample missing")
+        wait_for(lambda: [a["severity"] for a in call("/alerts", token=manager)
+                          if "Smoke" in a["message"] and a["status"] != "Resolved"] == expected,
+                 f"Unexpected smoke level after {smoke}")
+        seen = datetime.fromisoformat(call("/machines", token=manager)[0]["last_seen"].replace("Z", "+00:00"))
+        timestamp = datetime.fromisoformat(call("/analytics/readings", token=manager)[0]["timestamp"])
+        assert abs((seen - timestamp).total_seconds()) < 10, (seen, timestamp)
+    print("Passed smoke transitions, duplicate suppression and machine/readings time consistency.")
+    wait_for(lambda: len(captured()) >= 1, "No push for urgent smoke alert")
+    call("/alerts/device", body=dict(device, urgentOnly=False), token=manager)
+    sample = dict(machine_id=machine["id"], severity="Low", message="Maintenance requested")
+    call("/alerts", body=sample, token=manager, status=201)
+    wait_for(lambda: len(captured()) >= 2, "No push for low priority alert after opt-in")
+    call("/alerts/device", body={"fid": None}, token=manager)
+    call("/alerts", body=dict(sample, severity="Danger"), token=manager, status=201)
     # Exercise updates using the normal dashboards' roles and required fields.
     call("/machines/"+str(machine["id"]),method="PUT",token=admin,
          body=dict(name=serial, ro_id=ro["id"], status="Active", temp_limit_danger="40"))
@@ -227,6 +261,10 @@ def run_test(tmp, stack):
     call("/ro/"+str(ro["id"]),method="DELETE",token=admin)
     call("/omc/"+str(omc["id"]),method="DELETE",token=admin)
     assert call("/omc",token=admin)[0]["id"] == other["id"]
+    sent = captured()
+    assert [m["android"]["priority"] for m in sent] == ["high", "normal"], sent
+    assert all(m["fid"] == device["fid"] and m["data"] == {"kind": "outlet-alert"} for m in sent)
+    print("Passed simulated push delivery, outlet isolation, urgency, duplicate filtering and opt-out.")
     print("Passed startup, login, registration, assignment, feedback, authenticated telemetry, alerts, reports, logout and deletion.")
 
 

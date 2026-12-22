@@ -1,10 +1,11 @@
 const express = require('express');
-const { getAlerts, createAlert, updateAlert, deleteAlert } = require('../controllers/alertController');
+const { getAlerts, createAlert, updateAlert, deleteAlert, setDevice } = require('../controllers/alertController');
 const { protect, authorize } = require('../middlewares/authMiddleware');
 
 const router = express.Router();
 
 router.use(protect); // All alert routes require authentication
+router.post('/device', authorize('RO Manager'), setDevice);
 
 const { validate } = require('../middlewares/validationMiddleware');
 const { alertValidation } = require('../validators/alertValidators');

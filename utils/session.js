@@ -21,6 +21,6 @@ async function authenticate(token) {
   const claims = jwt.verify(token, process.env.JWT_SECRET);
   const user = await activeUser('id', claims.id);
   if (!user?.refresh_token || sessionId(user.refresh_token) !== claims.sid) throw new Error('Session expired');
-  return { id: user.id, username: user.username, role: user.role, roId: user.ro_id, omcId: user.tenant_omc, exp: claims.exp };
+  return { id: user.id, username: user.username, role: user.role, roId: user.ro_id, omcId: user.tenant_omc, exp: claims.exp, sid: claims.sid };
 }
 module.exports = { activeUser, authenticate, sessionId };

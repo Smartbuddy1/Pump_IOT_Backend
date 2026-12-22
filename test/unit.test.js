@@ -2,6 +2,67 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { measurement, waterReading, parseTelemetryCsv } = require('../utils/readings');
 const { tenantRooms, publicMachine } = require('../utils/tenantEvents');
+const { smokeState } = require('../services/smokeAlerts');
+
+test('smoke samples have exactly one level, including both threshold boundaries', () => {
+  const machine = { smoke_limit_low: '100', smoke_limit_danger: '300' };
+  for (const [value, expected] of [[99, null], [100, 'Low'], [299, 'Low'], [300, 'Danger'], [355, 'Danger'], [150, 'Low'], [0, null]]) {
+    assert.equal(smokeState({ ...machine, live_smoke: value }).severity, expected);
+  }
+  assert.equal(smokeState({ ...machine, live_smoke: null }), null);
+  assert.equal(smokeState({ ...machine, live_smoke: 'invalid' }), null);
+});
+
+test('push does not query devices or start delivery without explicit opt-in', t => {
+  const db = require('../config/db');
+  const { notifyOutlet } = require('../services/outletPush');
+  const query = t.mock.method(db, 'query', async () => ({ rows: [] }));
+  const previous = process.env.FCM_ENABLED;
+  try {
+    delete process.env.FCM_ENABLED;
+    notifyOutlet(7, 'Danger');
+    process.env.FCM_ENABLED = 'false';
+    notifyOutlet(7, 'Danger');
+    assert.equal(query.mock.callCount(), 0);
+  } finally {
+    if (previous === undefined) delete process.env.FCM_ENABLED;
+    else process.env.FCM_ENABLED = previous;
+  }
+});
+
+test('push uses the active session and sends no customer or machine details', async t => {
+  const db = require('../config/db');
+  const { sessionId } = require('../utils/session');
+  const { sendForMachine } = require('../services/outletPush');
+  const sent = [];
+  t.mock.method(db, 'query', async (_, args) => {
+    assert.deepEqual(args, [7, true]);
+    return { rows: [
+      { fid: 'current', refresh_token: 'abc', session_id: sessionId('abc') },
+      { fid: 'stale', refresh_token: 'new', session_id: sessionId('old') },
+    ] };
+  });
+  await sendForMachine(7, 'Danger', () => ({ send: async data => sent.push(data) }));
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].fid, 'current');
+  assert.equal(sent[0].android.priority, 'high');
+  assert.deepEqual(sent[0].data, { kind: 'outlet-alert' });
+});
+
+test('a retired device is removed only for the session that received the failure', async t => {
+  const db = require('../config/db');
+  const { sessionId } = require('../utils/session');
+  const { sendForMachine } = require('../services/outletPush');
+  const row = { fid: 'retired', refresh_token: 'abc', session_id: sessionId('abc') };
+  const query = t.mock.method(db, 'query', async () => ({ rows: [row] }));
+  await sendForMachine(7, 'Low', () => ({ send: async () => {
+    throw Object.assign(new Error('Device retired'), { code: 'messaging/registration-token-not-registered' });
+  } }));
+  assert.equal(query.mock.callCount(), 2);
+  const [sql, params] = query.mock.calls[1].arguments;
+  assert.match(sql, /DELETE FROM outlet_push_devices WHERE fid=\$1 AND session_id=\$2/);
+  assert.deepEqual(params, [row.fid, row.session_id]);
+});
 
 test('missing, malformed and out-of-range sensor values remain unavailable', () => {
   for (const raw of [null, undefined, '', 'sensor error', '110°C']) {

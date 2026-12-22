@@ -48,6 +48,18 @@ const initDatabase = () => db.transaction(async (client) => {
       );
     `);
 
+    // The API permits one active session per account. A push token must
+    // never follow a user to a different outlet or survive a new login.
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS outlet_push_devices (
+        user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        ro_id INTEGER NOT NULL REFERENCES ro(id) ON DELETE CASCADE,
+        session_id TEXT NOT NULL,
+        fid TEXT UNIQUE NOT NULL,
+        urgent_only BOOLEAN NOT NULL DEFAULT FALSE
+      );
+    `);
+
     // 4. Machines table
     await client.query(`
       CREATE TABLE IF NOT EXISTS machines (

@@ -1,4 +1,9 @@
 node_modules/
+*firebase-adminsdk*.json
+service-account*.json
+google-services.json
+happy-washroom-ec2.json
+__pycache__/
 .env
 .env.*
 !.env.example

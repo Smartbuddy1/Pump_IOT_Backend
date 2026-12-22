@@ -4,6 +4,7 @@ const ApiResponse = require('../utils/apiResponse');
 const { ensureManualsTable } = require('./manualController');
 
 const { tenantRooms, publicMachine } = require('../utils/tenantEvents');
+const { syncSmoke } = require('../services/smokeAlerts');
 
 const pickDefined = (...vals) => vals.find((v) => v !== undefined && v !== null && v !== '');
 
@@ -43,7 +44,8 @@ const extractMachinePayload = (body, existing = null) => {
 };
 
 const MACHINE_SELECT_SQL = `
-  SELECT m.*, r.status AS ro_status, r.name AS ro_name, o.status AS omc_status, o.name AS omc_name,
+  SELECT m.*, m.last_seen AT TIME ZONE 'UTC' AS last_seen,
+    r.status AS ro_status, r.name AS ro_name, o.status AS omc_status, o.name AS omc_name,
     CASE
       WHEN LOWER(COALESCE(r.status, '')) = 'inactive' OR LOWER(COALESCE(o.status, '')) = 'inactive' THEN 'Inactive'
       ELSE COALESCE(m.status, 'Inactive')
@@ -53,50 +55,10 @@ const MACHINE_SELECT_SQL = `
   LEFT JOIN omc o ON r.omc_id = o.id
 `;
 
-const syncSmokeAlertForMachine = async (machineRow, io, omcId) => {
-  if (!machineRow || !machineRow.id) return;
+const syncSmokeAlertForMachine = async (machineRow, io) => {
+  if (!machineRow?.id) return;
   try {
-    const smokeVal = parseFloat(String(machineRow.live_smoke ?? '0').replace(/[^0-9.-]/g, '')) || 0;
-    const rawDanger = machineRow.smoke_limit_danger;
-    const rawLow = machineRow.smoke_limit_low;
-    const dangerLimit = rawDanger !== null && rawDanger !== undefined && String(rawDanger).trim() !== '' && !isNaN(Number(rawDanger))
-      ? Number(rawDanger)
-      : 300;
-    const lowLimit = rawLow !== null && rawLow !== undefined && String(rawLow).trim() !== '' && !isNaN(Number(rawLow))
-      ? Number(rawLow)
-      : 100;
-
-    if (smokeVal >= dangerLimit) {
-      const existing = await db.query(
-        `SELECT id FROM alerts WHERE machine_id = $1 AND message LIKE '%Dangerous Smoke%' AND status != 'Resolved'`,
-        [machineRow.id]
-      );
-      if (existing.rows.length === 0) {
-        const msg = `Dangerous Smoke detected (${smokeVal} PPM >= ${dangerLimit} PPM limit)`;
-        await db.query(
-          `INSERT INTO alerts (machine_id, severity, message, status) VALUES ($1, 'Danger', $2, 'Open')`,
-          [machineRow.id, msg]
-        );
-        if (io) {
-          io.to(tenantRooms(machineRow.ro_id, omcId)).emit('new_alert', { machineId: machineRow.name, alertMessage: msg, severity: 'Danger', timestamp: new Date().toISOString() });
-        }
-      }
-    } else if (smokeVal >= lowLimit) {
-      const existing = await db.query(
-        `SELECT id FROM alerts WHERE machine_id = $1 AND message LIKE '%Elevated Smoke%' AND status != 'Resolved'`,
-        [machineRow.id]
-      );
-      if (existing.rows.length === 0) {
-        const msg = `Elevated Smoke alert (${smokeVal} PPM >= ${lowLimit} PPM limit)`;
-        await db.query(
-          `INSERT INTO alerts (machine_id, severity, message, status) VALUES ($1, 'Low', $2, 'Open')`,
-          [machineRow.id, msg]
-        );
-        if (io) {
-          io.to(tenantRooms(machineRow.ro_id, omcId)).emit('new_alert', { machineId: machineRow.name, alertMessage: msg, severity: 'Low', timestamp: new Date().toISOString() });
-        }
-      }
-    }
+    await syncSmoke(machineRow.id, io);
   } catch (err) {
     logger.warn(`[syncSmokeAlertForMachine] ${err.message}`);
   }
@@ -401,7 +363,7 @@ exports.createMachine = async (req, res, next) => {
       }
     }
     const io = req.app?.get('io');
-    await syncSmokeAlertForMachine(createdRow, io, targetRo.omc_id);
+    await syncSmokeAlertForMachine(createdRow, io);
     if (io) {
       io.to(tenantRooms(targetRoId, targetRo.omc_id)).emit('machine_assigned', {
         ...publicMachine(createdRow),
@@ -615,7 +577,7 @@ exports.updateMachine = async (req, res, next) => {
     }
 
     const io = req.app?.get('io');
-    await syncSmokeAlertForMachine(result.rows[0], io, destinationOmcId);
+    await syncSmokeAlertForMachine(result.rows[0], io);
     if (io) {
       const targetRoomsList = tenantRooms(result.rows[0].ro_id, destinationOmcId);
       const oldRoomsList = tenantRooms(existingMachine.ro_id, existingMachine.omc_id);
