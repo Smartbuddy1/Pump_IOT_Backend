@@ -1,6 +1,7 @@
 const db = require('../config/db');
 const logger = require('../utils/logger');
 const { sessionId } = require('../utils/session');
+const jwt = require('jsonwebtoken');
 
 const enabled = () => process.env.FCM_ENABLED === 'true';
 let messaging;
@@ -17,7 +18,7 @@ function sender() {
 async function sendForMachine(machineId, severity, transport = sender) {
   const urgent = ['danger', 'critical', 'high', 'severe'].includes(String(severity).toLowerCase().trim());
   const { rows } = await db.query(
-    `SELECT d.fid,d.session_id,u.refresh_token
+    `SELECT d.fid,d.session_id,d.user_id,u.refresh_token
        FROM machines m JOIN ro r ON r.id=m.ro_id JOIN omc o ON o.id=r.omc_id
        JOIN outlet_push_devices d ON d.ro_id=m.ro_id
        JOIN users u ON u.id=d.user_id AND u.ro_id=d.ro_id
@@ -26,6 +27,15 @@ async function sendForMachine(machineId, severity, transport = sender) {
         AND ($2::boolean OR NOT d.urgent_only)`, [machineId, urgent]);
   await Promise.all(rows.map(async row => {
     if (!row.refresh_token || sessionId(row.refresh_token) !== row.session_id) return;
+    try {
+      const session = jwt.verify(row.refresh_token, process.env.JWT_REFRESH_SECRET);
+      if (session.id !== row.user_id) return;
+    } catch (error) {
+      if (error.name === 'TokenExpiredError') {
+        await db.query('DELETE FROM outlet_push_devices WHERE fid=$1 AND session_id=$2', [row.fid, row.session_id]);
+      }
+      return;
+    }
     try {
       await transport().send({
         fid: row.fid,

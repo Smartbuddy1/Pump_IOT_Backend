@@ -135,6 +135,9 @@ exports.createRO = async (req, res, next) => {
 // @access  Private (Super Admin, OMC Admin, RO Manager)
 exports.updateRO = async (req, res, next) => {
   try {
+    if (req.user?.trainingPrefix != null) {
+      return res.status(403).json(new ApiResponse(403, null, 'Training outlet settings are managed by an administrator.'));
+    }
     const { id } = req.params;
     const { name, omc_id, location, status, contact, contact_password } = req.body;
 

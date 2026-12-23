@@ -2,6 +2,7 @@ const db = require('../config/db');
 const ApiResponse = require('../utils/apiResponse');
 const push = require('../services/outletPush');
 const { tenantRooms } = require('../utils/tenantEvents');
+const { sessionId } = require('../utils/session');
 
 exports.setDevice = async (req, res, next) => {
   try {
@@ -15,14 +16,20 @@ exports.setDevice = async (req, res, next) => {
       if (typeof fid !== 'string' || !/^[a-zA-Z0-9_-]{22}$/.test(fid) || typeof urgentOnly !== 'boolean') {
         return res.status(400).json(new ApiResponse(400, null, 'Invalid notification settings'));
       }
-      await db.transaction(async client => {
+      const registered = await db.transaction(async client => {
+        const user = await client.query(
+          "SELECT refresh_token FROM users WHERE id=$1 AND ro_id=$2 AND role='RO Manager' FOR UPDATE", [id, roId]);
+        const current = user.rows[0]?.refresh_token;
+        if (!current || sessionId(current) !== sid) return false;
         await client.query('DELETE FROM outlet_push_devices WHERE fid=$1 AND user_id<>$2', [fid, id]);
         await client.query(
           `INSERT INTO outlet_push_devices(user_id,ro_id,session_id,fid,urgent_only) VALUES ($1,$2,$3,$4,$5)
            ON CONFLICT(user_id) DO UPDATE SET ro_id=excluded.ro_id,session_id=excluded.session_id,
              fid=excluded.fid,urgent_only=excluded.urgent_only`,
           [id, roId, sid, fid, urgentOnly]);
+        return true;
       });
+      if (!registered) return res.status(401).json(new ApiResponse(401, null, 'Session expired'));
     }
     res.status(200).json(new ApiResponse(200, null, 'Device preferences saved'));
   } catch (error) { next(error); }
@@ -84,7 +91,8 @@ exports.getAlerts = async (req, res, next) => {
         FROM alerts a 
         LEFT JOIN machines m ON a.machine_id = m.id 
         LEFT JOIN ro r ON m.ro_id = r.id 
-        WHERE a.message NOT LIKE 'Customer Cleanliness Complaint%'
+        WHERE r.training_prefix IS NULL
+          AND a.message NOT LIKE 'Customer Cleanliness Complaint%'
           AND a.message NOT LIKE 'Customer Complaint%'
         ORDER BY a.timestamp DESC`
       );
@@ -104,7 +112,7 @@ exports.createAlert = async (req, res, next) => {
     const result = await db.query(
       `WITH target AS (
          SELECT m.id,m.ro_id,r.omc_id FROM machines m JOIN ro r ON r.id=m.ro_id
-         WHERE m.id=$1 AND ($4='Super Admin' OR ($4='OMC Admin' AND r.omc_id=$5)
+         WHERE r.training_prefix IS NULL AND m.id=$1 AND ($4='Super Admin' OR ($4='OMC Admin' AND r.omc_id=$5)
            OR ($4 IN ('RO Manager','Operator') AND m.ro_id=$6))
        ), created AS (
          INSERT INTO alerts (machine_id,severity,message) SELECT id,$2,$3 FROM target RETURNING *

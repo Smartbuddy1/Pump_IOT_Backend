@@ -25,6 +25,19 @@ const isSecureCookie = (req) =>
   process.env.NODE_ENV === 'production' &&
   (req.secure || String(req.get('x-forwarded-proto') || '').split(',')[0].trim().toLowerCase() === 'https');
 
+// Device registration and session replacement lock the same user row. An old
+// logout must never invalidate a newer login or remove its notification target.
+async function endSession(userId, expectedSid) {
+  return db.transaction(async client => {
+    const result = await client.query('SELECT refresh_token FROM users WHERE id=$1 FOR UPDATE', [userId]);
+    const current = result.rows[0]?.refresh_token;
+    if (!current || sessionId(current) !== expectedSid) return false;
+    await client.query('UPDATE users SET refresh_token=NULL WHERE id=$1', [userId]);
+    await client.query('DELETE FROM outlet_push_devices WHERE user_id=$1 AND session_id=$2', [userId, expectedSid]);
+    return true;
+  });
+}
+
 // @desc    Register a user
 // @route   POST /api/v1/auth/register
 // @access  Private (Super Admin)
@@ -135,8 +148,10 @@ exports.login = async (req, res, next) => {
     const refreshToken = signRefreshToken(user.id);
     const token = signToken(user.id, user.role, refreshToken);
 
-    // Save refresh token in DB
-    await db.query('UPDATE users SET refresh_token = $1 WHERE id = $2', [refreshToken, user.id]);
+    await db.transaction(async client => {
+      await client.query('UPDATE users SET refresh_token = $1 WHERE id = $2', [refreshToken, user.id]);
+      await client.query('DELETE FROM outlet_push_devices WHERE user_id=$1', [user.id]);
+    });
 
     req.app.get("io")?.in("user_" + user.id).disconnectSockets(true);
 
@@ -214,14 +229,16 @@ exports.logout = async (req, res, next) => {
       const authHeader = req.headers.authorization || '';
       const bearerMatch = authHeader.match(/^Bearer\s+(\S+)$/i);
       if (bearerMatch) {
+        const { authenticate } = require('../utils/session');
+        let sessionUser;
         try {
-          const { authenticate } = require('../utils/session');
-          const sessionUser = await authenticate(bearerMatch[1]);
-          if (sessionUser?.id) {
-            await db.query('UPDATE users SET refresh_token = NULL WHERE id = $1', [sessionUser.id]);
-            req.app.get('io')?.in('user_' + sessionUser.id).disconnectSockets(true);
-          }
-        } catch {}
+          sessionUser = await authenticate(bearerMatch[1]);
+        } catch (err) {
+          if (err.message !== 'Session expired' && !(err instanceof jwt.JsonWebTokenError)) throw err;
+        }
+        if (sessionUser?.id && await endSession(sessionUser.id, sessionUser.sid)) {
+          req.app.get('io')?.in('user_' + sessionUser.id).disconnectSockets(true);
+        }
       }
       return res.status(204).end();
     }
@@ -229,12 +246,10 @@ exports.logout = async (req, res, next) => {
     const refreshToken = cookies.jwt;
 
     // Check if refresh token in DB
-    const userResult = await db.query('SELECT * FROM users WHERE refresh_token = $1', [refreshToken]);
+    const userResult = await db.query('SELECT id FROM users WHERE refresh_token = $1', [refreshToken]);
     const user = userResult.rows[0];
 
-    if (user) {
-      // Delete refresh token in DB
-      await db.query('UPDATE users SET refresh_token = NULL WHERE id = $1 AND refresh_token=$2', [user.id, refreshToken]);
+    if (user && await endSession(user.id, sessionId(refreshToken))) {
       req.app.get('io')?.in('user_' + user.id).disconnectSockets(true);
     }
 

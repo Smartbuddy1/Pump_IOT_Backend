@@ -25,7 +25,7 @@ exports.getPublicMachineDetails = async (req, res, next) => {
       FROM machines m
       LEFT JOIN ro r ON m.ro_id = r.id
       LEFT JOIN omc o ON r.omc_id = o.id
-      WHERE LOWER(m.name) = LOWER($1) OR CAST(m.id AS TEXT) = $1
+      WHERE r.training_prefix IS NULL AND (LOWER(m.name) = LOWER($1) OR CAST(m.id AS TEXT) = $1)
       LIMIT 1
     `;
     const result = await db.query(query, [cleanId]);
@@ -111,7 +111,7 @@ exports.submitFeedback = async (req, res, next) => {
         FROM machines m
         LEFT JOIN ro r ON m.ro_id = r.id
         LEFT JOIN omc o ON r.omc_id = o.id
-        WHERE LOWER(m.name) = LOWER($1) OR CAST(m.id AS TEXT) = $1
+        WHERE r.training_prefix IS NULL AND (LOWER(m.name) = LOWER($1) OR CAST(m.id AS TEXT) = $1)
         LIMIT 1
       `, [cleanMachineName]);
 
@@ -225,7 +225,9 @@ exports.getFeedbacks = async (req, res, next) => {
       if (!omcId) return res.status(200).json(new ApiResponse(200, [], 'Feedbacks retrieved successfully'));
       params.push(omcId);
       conditions.push(`COALESCE(f.omc_id, r.omc_id) = $${params.length}`);
-    } else if (role !== 'Super Admin') {
+    } else if (role === 'Super Admin') {
+      conditions.push('r.training_prefix IS NULL');
+    } else {
       return res.status(200).json(new ApiResponse(200, [], 'Feedbacks retrieved successfully'));
     }
 

@@ -38,7 +38,7 @@ async function findMachine(name) {
       m.nh3_limit_danger,m.nh3_limit_low,m.h2s_limit_danger,m.h2s_limit_low,
       m.smoke_limit_danger,m.smoke_limit_low,m.water_level_trigger
      FROM machines m JOIN ro r ON m.ro_id=r.id JOIN omc o ON o.id=r.omc_id
-     WHERE LOWER(m.name)=LOWER($1) AND r.status='Active' AND o.status='Active'`, [name]);
+     WHERE LOWER(m.name)=LOWER($1) AND r.training_prefix IS NULL AND r.status='Active' AND o.status='Active'`, [name]);
   return result.rows[0];
 }
 
@@ -473,7 +473,7 @@ const initMqtt = (io) => {
             'UPDATE machines SET wifi_name = $1 WHERE id = $2',
             [ssid, machineInfo.id]
           );
-          logger.info(`[MQTT WiFi] Updated WiFi credentials for ${machineIdStr}: SSID="${ssid}"`);
+          logger.info(`[MQTT WiFi] Updated network settings for ${machineIdStr}`);
 
           const canonicalId = machineInfo.name;
           if (io) {

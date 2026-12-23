@@ -2,6 +2,7 @@ const crypto = require('crypto');
 const db = require('../config/db');
 const ApiResponse = require('../utils/apiResponse');
 const logger = require('../utils/logger');
+const { acceptsTrainingSerial } = require('../utils/trainingOutlet');
 
 let tableEnsured = false;
 
@@ -184,6 +185,10 @@ exports.verifyManualQr = async (req, res, next) => {
       return res.status(400).json(new ApiResponse(400, null, 'QR payload or Machine ID is required'));
     }
 
+    if (!acceptsTrainingSerial(req.user?.trainingPrefix, machineId, token)) {
+      return res.status(403).json(new ApiResponse(403, null, 'Enter a machine ID for this training outlet.'));
+    }
+
     // 1. Lookup manual by qr_token first (if token provided), otherwise by machine_id
     let manualRow = null;
     if (token) {
@@ -215,6 +220,9 @@ exports.verifyManualQr = async (req, res, next) => {
     }
 
     const effectiveMachineId = manualRow?.machine_id || machineId;
+    if (req.user?.trainingPrefix != null && manualRow) {
+      return res.status(403).json(new ApiResponse(403, null, 'Use an unprovisioned training ID.'));
+    }
 
     // 2. Enforce 1-time scan: if manual is already used OR machine already assigned in machines table -> Existing QR
     if (manualRow && manualRow.is_used) {
@@ -246,6 +254,9 @@ exports.verifyManualQr = async (req, res, next) => {
 
     if (existingMachineRes.rows.length > 0 && existingMachineRes.rows[0].ro_id) {
       const em = existingMachineRes.rows[0];
+      if (req.user?.trainingPrefix != null && em.ro_id !== req.user.roId) {
+        return res.status(403).json(new ApiResponse(403, null, 'This training ID is unavailable.'));
+      }
       return res.status(409).json(
         new ApiResponse(
           409,

@@ -33,6 +33,8 @@ const initDatabase = () => db.transaction(async (client) => {
     `);
 
     await client.query('ALTER TABLE ro ADD COLUMN IF NOT EXISTS report_logo TEXT');
+    // Set only by the operator's training outlet tool. Existing outlets stay unchanged.
+    await client.query('ALTER TABLE ro ADD COLUMN IF NOT EXISTS training_prefix VARCHAR(24)');
 
     // 3. Users table
     await client.query(`

@@ -30,15 +30,28 @@ test('push does not query devices or start delivery without explicit opt-in', t 
   }
 });
 
+function pushRegistration(t, fid, expiresIn = '1h') {
+  const previous = process.env.JWT_REFRESH_SECRET;
+  process.env.JWT_REFRESH_SECRET = require('node:crypto').randomBytes(32).toString('hex');
+  t.after(() => {
+    if (previous === undefined) delete process.env.JWT_REFRESH_SECRET;
+    else process.env.JWT_REFRESH_SECRET = previous;
+  });
+  const token = require('jsonwebtoken').sign({id: 19}, process.env.JWT_REFRESH_SECRET, {expiresIn});
+  return {fid, user_id: 19, refresh_token: token, session_id: require('../utils/session').sessionId(token)};
+}
+
 test('push uses the active session and sends no customer or machine details', async t => {
   const db = require('../config/db');
   const { sessionId } = require('../utils/session');
   const { sendForMachine } = require('../services/outletPush');
   const sent = [];
+  const current = pushRegistration(t, 'current');
   t.mock.method(db, 'query', async (_, args) => {
     assert.deepEqual(args, [7, true]);
     return { rows: [
-      { fid: 'current', refresh_token: 'abc', session_id: sessionId('abc') },
+      current,
+      { ...current, user_id: 20, fid: 'wrong user' },
       { fid: 'stale', refresh_token: 'new', session_id: sessionId('old') },
     ] };
   });
@@ -49,11 +62,22 @@ test('push uses the active session and sends no customer or machine details', as
   assert.deepEqual(sent[0].data, { kind: 'outlet-alert' });
 });
 
+test('a session past its refresh expiry cannot receive push or retain its device registration', async t => {
+  const db = require('../config/db');
+  const { sendForMachine } = require('../services/outletPush');
+  const expired = pushRegistration(t, 'expired', -5);
+  const query = t.mock.method(db, 'query', async () => ({ rows: [expired] }));
+  const transport = t.mock.fn();
+  await sendForMachine(7, 'Danger', transport);
+  assert.equal(transport.mock.callCount(), 0);
+  assert.equal(query.mock.callCount(), 2);
+  assert.deepEqual(query.mock.calls[1].arguments[1], [expired.fid, expired.session_id]);
+});
+
 test('a retired device is removed only for the session that received the failure', async t => {
   const db = require('../config/db');
-  const { sessionId } = require('../utils/session');
   const { sendForMachine } = require('../services/outletPush');
-  const row = { fid: 'retired', refresh_token: 'abc', session_id: sessionId('abc') };
+  const row = pushRegistration(t, 'retired');
   const query = t.mock.method(db, 'query', async () => ({ rows: [row] }));
   await sendForMachine(7, 'Low', () => ({ send: async () => {
     throw Object.assign(new Error('Device retired'), { code: 'messaging/registration-token-not-registered' });

@@ -53,7 +53,8 @@ function addJoinedTenantScope(req, params, roExpr = 'm.ro_id', omcExpr = 'r.omc_
     return sql;
   }
   if (role === 'Super Admin') {
-    let sql = '';
+    // Synthetic history belongs only to the training outlet, never to business totals.
+    let sql = ' AND r.training_prefix IS NULL';
     if (qOmcId && qOmcId !== 'All') {
       sql += ' AND ' + buildOmcMatch(omcExpr, qOmcId, params);
     }

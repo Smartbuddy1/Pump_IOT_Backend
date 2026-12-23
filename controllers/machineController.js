@@ -2,6 +2,7 @@ const logger = require('../utils/logger');
 const db = require('../config/db');
 const ApiResponse = require('../utils/apiResponse');
 const { ensureManualsTable } = require('./manualController');
+const { acceptsTrainingSerial } = require('../utils/trainingOutlet');
 
 const { tenantRooms, publicMachine } = require('../utils/tenantEvents');
 const { syncSmoke } = require('../services/smokeAlerts');
@@ -80,7 +81,7 @@ exports.getMachines = async (req, res, next) => {
       if (!omcId) return res.status(200).json(new ApiResponse(200, [], 'Machines retrieved successfully'));
       result = await db.query(`${MACHINE_SELECT_SQL} WHERE r.omc_id = $1 ORDER BY m.created_at DESC`, [omcId]);
     } else if (role === 'Super Admin') {
-      result = await db.query(`${MACHINE_SELECT_SQL} ORDER BY m.created_at DESC`);
+      result = await db.query(`${MACHINE_SELECT_SQL} WHERE r.training_prefix IS NULL ORDER BY m.created_at DESC`);
     } else {
       return res.status(200).json(new ApiResponse(200, [], 'Machines retrieved successfully'));
     }
@@ -179,6 +180,9 @@ exports.createMachine = async (req, res, next) => {
     let targetRo;
     await ensureManualsTable();
     const rawQrToken = String(qrToken || qr_token || '').trim() || null;
+    if (!acceptsTrainingSerial(req.user?.trainingPrefix, cleanName, rawQrToken)) {
+      return res.status(403).json(new ApiResponse(403, null, 'Enter a machine ID for this training outlet.'));
+    }
     const isScanFlow = Boolean(rawQrToken || fromQrScan);
 
     const dateVal = install_date || created_at || new Date();
@@ -204,13 +208,17 @@ exports.createMachine = async (req, res, next) => {
       await client.query('BEGIN');
 
       const roCheck = await client.query(
-        `SELECT r.name, r.status, r.omc_id, o.status AS omc_status
+        `SELECT r.name, r.status, r.omc_id, r.training_prefix, o.status AS omc_status
          FROM ro r LEFT JOIN omc o ON r.omc_id = o.id
          WHERE r.id = $1 FOR SHARE OF r`,
         [targetRoId]
       );
       targetRo = roCheck.rows[0];
       if (!targetRo) throw Object.assign(new Error('Selected RO not found'), {statusCode: 400});
+      if (targetRo.training_prefix != null &&
+          (!acceptsTrainingSerial(targetRo.training_prefix, cleanName, rawQrToken) || wifiN || wifiP)) {
+        throw Object.assign(new Error('Use a training ID and leave Wi-Fi fields empty.'), {statusCode: 403});
+      }
       if (req.user.role === 'OMC Admin' && targetRo.omc_id !== req.user.omcId) {
         throw Object.assign(new Error('Invalid destination RO'), {statusCode: 403});
       }
@@ -257,6 +265,9 @@ exports.createMachine = async (req, res, next) => {
         );
         if (byIdRes.rows.length > 0) {
           matchedManual = byIdRes.rows[0];
+          if (targetRo.training_prefix != null) {
+            throw Object.assign(new Error('Training cannot claim provisioned hardware.'), {statusCode: 403});
+          }
           if (matchedManual.is_used && isScanFlow) {
             await client.query('ROLLBACK');
             return res.status(409).json(
@@ -275,6 +286,9 @@ exports.createMachine = async (req, res, next) => {
          FOR UPDATE OF m`,
         [cleanName]
       );
+      if (targetRo.training_prefix != null && dupCheck.rows.some(row => row.ro_id !== targetRoId)) {
+        throw Object.assign(new Error('Training cannot claim provisioned hardware.'), {statusCode: 403});
+      }
       const existingUnassigned = dupCheck.rows.find(row => !row.ro_id);
       if (dupCheck.rows.length > 0 && !existingUnassigned) {
         await client.query('ROLLBACK');
@@ -363,8 +377,8 @@ exports.createMachine = async (req, res, next) => {
       }
     }
     const io = req.app?.get('io');
-    await syncSmokeAlertForMachine(createdRow, io);
-    if (io) {
+    if (targetRo.training_prefix == null) await syncSmokeAlertForMachine(createdRow, io);
+    if (io && targetRo.training_prefix == null) {
       io.to(tenantRooms(targetRoId, targetRo.omc_id)).emit('machine_assigned', {
         ...publicMachine(createdRow),
         ro_name: targetRo.name,
@@ -528,7 +542,7 @@ exports.updateMachine = async (req, res, next) => {
     const query = `UPDATE machines SET ${fields.join(', ')} ${whereClause} RETURNING *`;
     const result = await db.transaction(async client => {
       const destination = await client.query(
-        `SELECT r.omc_id, r.name, r.status, o.status AS omc_status
+        `SELECT r.omc_id, r.name, r.status, r.training_prefix, o.status AS omc_status
          FROM ro r LEFT JOIN omc o ON r.omc_id = o.id
          WHERE r.id = $1 FOR SHARE OF r`,
         [effectiveRoId]
@@ -545,10 +559,13 @@ exports.updateMachine = async (req, res, next) => {
       destinationOmcId = destination.rows[0].omc_id;
       destinationRoName = destination.rows[0].name;
       const locked = await client.query(
-        `SELECT m.name, r.omc_id FROM machines m LEFT JOIN ro r ON r.id = m.ro_id
+        `SELECT m.name, r.omc_id, r.training_prefix FROM machines m LEFT JOIN ro r ON r.id = m.ro_id
          WHERE m.id = $1 FOR UPDATE OF m`, [existingMachine.id]);
       if (!locked.rowCount || (req.user.role === 'OMC Admin' && locked.rows[0].omc_id !== req.user.omcId)) {
         throw Object.assign(new Error('Machine no longer available'), {statusCode: 404});
+      }
+      if (destination.rows[0].training_prefix != null || locked.rows[0].training_prefix != null) {
+        throw Object.assign(new Error('Training machines cannot be reconfigured or transferred.'), {statusCode: 403});
       }
       const updated = await client.query(query, params);
       if (locked.rows[0].name !== targetName) {

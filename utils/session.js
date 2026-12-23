@@ -6,7 +6,7 @@ const sessionId = token => createHash('sha256').update(token).digest('hex');
 
 async function activeUser(column, value) {
   const { rows } = await db.query(
-    `SELECT u.*, COALESCE(r.omc_id, u.omc_id) AS tenant_omc
+    `SELECT u.*, r.training_prefix, COALESCE(r.omc_id, u.omc_id) AS tenant_omc
      FROM users u LEFT JOIN ro r ON r.id=u.ro_id
      LEFT JOIN omc o ON o.id=COALESCE(r.omc_id,u.omc_id)
      WHERE u.${column}=$1 AND (
@@ -21,6 +21,7 @@ async function authenticate(token) {
   const claims = jwt.verify(token, process.env.JWT_SECRET);
   const user = await activeUser('id', claims.id);
   if (!user?.refresh_token || sessionId(user.refresh_token) !== claims.sid) throw new Error('Session expired');
-  return { id: user.id, username: user.username, role: user.role, roId: user.ro_id, omcId: user.tenant_omc, exp: claims.exp, sid: claims.sid };
+  return { id: user.id, username: user.username, role: user.role, roId: user.ro_id, omcId: user.tenant_omc,
+    trainingPrefix: user.training_prefix, exp: claims.exp, sid: claims.sid };
 }
 module.exports = { activeUser, authenticate, sessionId };

@@ -1,4 +1,6 @@
 """Exercise the normal HTTP and MQTT flows against a disposable local stack."""
+import argparse
+import getpass
 import json
 import os
 import secrets
@@ -42,11 +44,19 @@ def wait_for(check, message):
     raise AssertionError(message)
 
 
-def run_test(tmp, stack):
+def run_test(tmp, stack, local_review=False):
     pg_bin = os.getenv("PG_BIN")
     broker_bin = os.getenv("MOSQUITTO_BIN")
     pgctl = binary("pg_ctl", pg_bin)
     pg, broker, api = free_port(), free_port(), free_port()
+    if local_review:
+        api = 5000  # SmartBuddy_Mobile/app/run-local.ps1 forwards this port.
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", api))
+        # Keep the simulated broker port offline and reserved. No real machines.
+        reserved = stack.enter_context(socket.socket())
+        reserved.bind(("127.0.0.1", 0))
+        broker = reserved.getsockname()[1]
     data = tmp / "pg"
     app = tmp / "app"
     app.mkdir()
@@ -54,6 +64,9 @@ def run_test(tmp, stack):
         shutil.copytree(ROOT / folder, app / folder)
     for file in ["init_db.js","server.js"]:
         shutil.copy2(ROOT / file, app / file)
+    (app / "tools").mkdir()
+    review_tool = app / "tools" / "prepare_play_review.js"
+    shutil.copy2(ROOT / "tools" / review_tool.name, review_tool)
     password = secrets.token_urlsafe(24)
     serial = "TESTOMC001"
     pushes = tmp / "pushes.jsonl"
@@ -70,6 +83,11 @@ def run_test(tmp, stack):
     def command(args, **options):
         return subprocess.run(args, env=env, cwd=tmp, check=True, timeout=60,
                               creationflags=FLAGS, **options)
+
+    def provision(*args, value=""):
+        output = command([binary("node"), review_tool, *args], input=value, text=True, stdout=subprocess.PIPE).stdout
+        assert not value or value not in output
+        return json.loads(output.splitlines()[-1])
 
     def start(args, cwd):
         log = stack.enter_context((tmp / (Path(args[0]).stem + ".log")).open("w"))
@@ -93,6 +111,28 @@ def run_test(tmp, stack):
     command([pgctl, "-D", data, "-l", tmp / "postgres.log", "-w", "-o",
              f"-h 127.0.0.1 -p {pg} -c timezone=UTC", "start"], stdout=subprocess.DEVNULL)
     stack.callback(command, [pgctl, "-D", data, "-w", "-m", "fast", "stop"], stdout=subprocess.DEVNULL)
+    if local_review:
+        env["FCM_ENABLED"] = "false"
+        command([binary("node"), app / "init_db.js"], stdout=subprocess.DEVNULL)
+        secret = getpass.getpass("Choose a temporary local password (16-72 printable ASCII characters, no spaces): ")
+        created = provision("--create", env["DB_NAME"], value=secret)
+        server = start([binary("node"), "server.js"], app)
+
+        def ready_to_review():
+            if server.poll() is not None:
+                raise RuntimeError("Local server stopped. Check port 5000 and installed dependencies.")
+            try:
+                HTTP.open(f"http://127.0.0.1:{api}/api/health", timeout=2).close()
+            except HTTPError as response:
+                with response:
+                    return response.code == 503 and json.load(response).get("database") == "ready"
+            return False
+
+        wait_for(ready_to_review, "Local review database did not start")
+        print(f"Local review only on 127.0.0.1:{api}. MQTT and push are off.")
+        print(f"Username {created['username']}  |  Machine ID for Scan {created['prefix']}002")
+        input("Keep this window open during testing. Press Enter to stop and discard the test data. ")
+        return
     passwords = tmp / "passwords"
     for user in ["omc-service", serial]:
         command([binary("mosquitto_passwd", broker_bin), "-H", "sha512-pbkdf2", *([] if passwords.exists() else ["-c"]),
@@ -267,7 +307,88 @@ def run_test(tmp, stack):
     print("Passed simulated push delivery, outlet isolation, urgency, duplicate filtering and opt-out.")
     print("Passed startup, login, registration, assignment, feedback, authenticated telemetry, alerts, reports, logout and deletion.")
 
+    # The same app and auth routes must work with a separate training outlet.
+    reporting_paths = [
+        "/machines", "/alerts", "/feedback", "/analytics/dashboard-stats", "/analytics/history",
+        "/analytics/readings", "/analytics/sensor-reports", "/analytics/footfall-reports",
+        "/analytics/footfall-readings",
+    ]
+    baseline = {path: call(path, token=admin) for path in reporting_paths}
+    secret = secrets.token_urlsafe(24)
+    assert provision("--check")["status"] == "NOT CREATED"
+    created = provision("--create", env["DB_NAME"], value=secret)
+    assert created["status"] == "CREATED"
+    assert provision("--create", env["DB_NAME"], value=secrets.token_urlsafe(24))["status"] == "EXISTS"
+    prefix = created["prefix"]
+    assert provision("--check")["prefix"] == prefix
+    credentials = dict(username=created["username"], password=secret)
+    def registrations():
+        query = ("SELECT count(*) FROM outlet_push_devices d JOIN users u ON d.user_id=u.id "
+                 "WHERE u.username='hw_play_review'")
+        return int(command([binary("psql", pg_bin), "-X", "-h", "127.0.0.1", "-p", str(pg),
+                            "-U", env["DB_USER"], "-d", env["DB_NAME"], "-Atc", query],
+                           text=True, stdout=subprocess.PIPE).stdout.strip())
+
+    first_login, old_cookie = request("/api/v1/auth/login", body=credentials)
+    first = first_login["data"]
+    assert first["user"]["role"] == "RO Manager"
+    review_device = {"fid": "c" + "Q" * 21, "urgentOnly": False}
+    call("/alerts/device", token=first["token"], body=review_device)
+    assert registrations() == 1
+    next_login, review_cookie = request("/api/v1/auth/login", body=credentials)
+    review = next_login["data"]["token"]
+    assert registrations() == 0
+    call("/alerts/device", token=review, body=review_device)
+    request("/api/v1/auth/logout", {}, cookie=old_cookie)
+    request("/api/v1/auth/logout", {}, token=first["token"], status=204)
+    assert registrations() == 1
+    call("/machines", token=first["token"], status=401)
+    outlets = call("/ro", token=review)
+    assert len(outlets) == 1 and outlets[0]["name"] == "Training Outlet"
+    assert len(call("/omc", token=review)) == 1
+    assert [m["name"] for m in call("/machines", token=review)] == [prefix + "001"]
+    assert len(call("/feedback", token=review)) == 1
+    assert len(call("/alerts", token=review)) == 1
+    assert len(call("/analytics/readings", token=review)) == 7
+    assert call("/analytics/sensor-reports", token=review)
+    assert call("/analytics/footfall-reports", token=review)
+    call("/feedback/machine/" + prefix + "001", status=404)
+    call("/feedback/public", body=dict(machineId=prefix + "001", rating=5), status=404)
+    call("/manuals/verify?machineId=OTHER_SERIAL", token=review, status=403)
+    call("/manuals/verify?token=" + qr, token=review, status=403)
+    call("/machines", body=dict(name="OTHER_SERIAL"), token=review, status=403)
+    call("/ro/" + str(outlets[0]["id"]), method="PUT", token=review, body=dict(name="Changed"), status=403)
+    target = prefix + "002"
+    assert call("/manuals/verify?machineId=" + target, token=review)["valid"]
+    assignment = dict(name=target, fromQrScan=True, type="Dispenser", status="Inactive",
+                      ro_id=other_ro["id"], wifiName="", wifiPassword="")
+    call("/machines", body=dict(assignment, wifiName="training", wifiPassword="unused"), token=review, status=403)
+    linked = call("/machines", body=assignment, token=review, status=201)
+    assert linked["ro_id"] == outlets[0]["id"]
+    call("/machines/" + str(linked["id"]), token=admin, method="PUT",
+         body=dict(name=target, ro_id=other_ro["id"], status="Active"), status=403)
+    call("/alerts", body=dict(machine_id=linked["id"], severity="Low", message="Training alert"),
+         token=review, status=404)
+    for path, expected in baseline.items():
+        assert call(path, token=admin) == expected, "Training changed business reporting at " + path
+    print("Passed unchanged business totals across nine endpoints and blocked public feedback for training.")
+    call("/manuals/verify?machineId=" + target, token=review, status=409)
+    assert call("/manuals/verify?machineId=" + prefix + "003", token=review)["valid"]
+    assert not any(m["name"].startswith(prefix) for m in call("/machines", token=other_manager))
+    request("/api/v1/auth/logout", {}, cookie=review_cookie)
+    assert registrations() == 0
+    final_login = call("/auth/login", body=credentials)["token"]
+    call("/alerts/device", token=final_login, body=review_device)
+    request("/api/v1/auth/logout", {}, token=final_login, status=204)
+    assert registrations() == 0
+    call("/machines", token=final_login, status=401)
+    print("Passed device cleanup on re-login, cookie and bearer logout, and protection against late logout.")
+    print("Passed training provisioning, repeated login, outlet isolation, reports, serial and Wi-Fi restrictions.")
+
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--review-local", action="store_true", help="Run a temporary local outlet for the Android debug app")
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="omc-test-") as temp, ExitStack() as stack:
-        run_test(Path(temp),stack)
+        run_test(Path(temp), stack, local_review=args.review_local)
