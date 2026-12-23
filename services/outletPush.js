@@ -43,7 +43,11 @@ async function sendForMachine(machineId, severity, transport = sender) {
         android: { priority: urgent ? 'high' : 'normal', ttl: 60 * 60 * 1000 },
       });
     } catch (error) {
-      if (['messaging/registration-token-not-registered', 'messaging/invalid-registration-token'].includes(error.code)) {
+      if ([
+        'messaging/installation-id-not-registered',
+        'messaging/registration-token-not-registered',
+        'messaging/invalid-registration-token',
+      ].includes(error.code)) {
         await db.query('DELETE FROM outlet_push_devices WHERE fid=$1 AND session_id=$2', [row.fid, row.session_id]);
       } else {
         logger.warn('Outlet push delivery failed. Scheduled checks will retry alert retrieval.');

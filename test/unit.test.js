@@ -74,6 +74,20 @@ test('a session past its refresh expiry cannot receive push or retain its device
   assert.deepEqual(query.mock.calls[1].arguments[1], [expired.fid, expired.session_id]);
 });
 
+test('an unregistered Firebase installation is removed only for its original session', async t => {
+  const db = require('../config/db');
+  const { sendForMachine } = require('../services/outletPush');
+  const row = pushRegistration(t, 'retired-fid');
+  const query = t.mock.method(db, 'query', async () => ({ rows: [row] }));
+  await sendForMachine(7, 'Danger', () => ({ send: async () => {
+    throw Object.assign(new Error('Installation retired'), { code: 'messaging/installation-id-not-registered' });
+  } }));
+  assert.equal(query.mock.callCount(), 2);
+  const [sql, params] = query.mock.calls[1].arguments;
+  assert.match(sql, /DELETE FROM outlet_push_devices WHERE fid=\$1 AND session_id=\$2/);
+  assert.deepEqual(params, [row.fid, row.session_id]);
+});
+
 test('a retired device is removed only for the session that received the failure', async t => {
   const db = require('../config/db');
   const { sendForMachine } = require('../services/outletPush');
